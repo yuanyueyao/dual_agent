@@ -14,6 +14,10 @@
 """
 Implement base data transfer protocol between any two functions, modules.
 We can subclass Protocol to define more detailed batch info with specific keys
+
+【中文】**DataProto** 是 verl 的「批次容器」：``batch`` 为 TensorDict（可整体切片/上设备），
+``non_tensor_batch`` 为按 batch 维对齐的 numpy 对象数组，``meta_info`` 放温度、步数等标量/小 dict。
+Driver 与 Ray Worker、以及 rollout 与 trainer 之间传参多靠它；可 pickle / torch.save 做跨进程序列化。
 """
 
 import contextlib
@@ -64,21 +68,16 @@ class _DataProtoConfigMeta(type):
 
 
 class DataProtoConfig(metaclass=_DataProtoConfigMeta):
-    pass
+    """【中文】全局开关：如 ``VERL_AUTO_PADDING`` 或 ``DataProtoConfig.auto_padding`` 控制是否自动 pad batch。"""
 
 
 _padding_size_key = "_padding_size_key_x123d"
 
 
 def pad_dataproto_to_divisor(data: "DataProto", size_divisor: int):
-    """Pad a DataProto to size divisible by size_divisor
+    """Pad a DataProto to size divisible by size_divisor.
 
-    Args:
-        size_divisor (int): size divisor
-
-    Returns:
-        data: (DataProto): the padded DataProto
-        pad_size (int)
+    【中文】多卡 DP 要求 batch 维整除 world_size 时常用；尾部重复子 batch 凑齐，训练后应用 ``unpad_dataproto`` 丢掉填充。
     """
     assert isinstance(data, DataProto), "data must be a DataProto"
     if len(data) % size_divisor != 0:
@@ -99,14 +98,20 @@ def pad_dataproto_to_divisor(data: "DataProto", size_divisor: int):
 
 
 def unpad_dataproto(data: "DataProto", pad_size):
-    """Unpad the data proto with pad_size. i.e. `data[:-pad_size]`"""
+    """Unpad the data proto with pad_size. i.e. `data[:-pad_size]`
+
+    【中文】与 ``pad_dataproto_to_divisor`` 成对使用，避免伪样本参与 loss/metrics。
+    """
     if pad_size != 0:
         data = data[:-pad_size]
     return data
 
 
 def union_tensor_dict(tensor_dict1: TensorDict, tensor_dict2: TensorDict) -> TensorDict:
-    """Union two tensordicts."""
+    """Merge keys from tensor_dict2 into tensor_dict1; overlapping keys must be identical tensors.
+
+    【中文】类似 ``dict`` 更新，但同名键要求 ``equal``，用于把 rollout 新字段并入训练 batch。
+    """
     assert tensor_dict1.batch_size == tensor_dict2.batch_size, (
         f"Two tensor dict must have identical batch size. Got {tensor_dict1.batch_size} and {tensor_dict2.batch_size}"
     )
@@ -307,6 +312,8 @@ def collate_fn(x: list["DataProtoItem"]):
 
 @dataclass
 class DataProtoItem:
+    """【中文】单条样本视图：``DataProto[int]`` 返回；batch 可能是一行 TensorDict slice。"""
+
     # TODO(zhangchi.usc1992) add consistency check
     batch: TensorDict = None
     non_tensor_batch: dict = field(default_factory=dict)
@@ -320,6 +327,9 @@ class DataProto:
     It contains a batch (TensorDict) and a meta_info (Dict). The batch is a TensorDict https://pytorch.org/tensordict/.
     TensorDict allows you to manipulate a dictionary of Tensors like a single Tensor. Ideally, the tensors with the
     same batch size should be put inside batch.
+
+    【中文】``non_tensor_batch``：字符串、list、PIL 路径等按行存 ``np.ndarray(object)``，与 ``batch`` 第 0 维长度一致。
+    ``union`` / ``select_idxs`` / ``chunk`` 等用于 GRPO 重复采样、按 uid 子集、多段流水线拼接。
     """
 
     batch: TensorDict = None
@@ -342,6 +352,8 @@ class DataProto:
     def __getitem__(self, item):
         """
         Enhanced indexing for DataProto objects.
+
+        【中文】整型下标得 ``DataProtoItem``；slice / list / tensor 下标得子 ``DataProto``（仍含原 ``meta_info`` 引用需注意拷贝）。
 
         Args:
             item: Can be one of:
@@ -453,6 +465,8 @@ class DataProto:
     def check_consistency(self):
         """Check the consistency of the DataProto. Mainly for batch and non_tensor_batch
         We expose this function as a public one so that user can call themselves directly
+
+        【中文】构造后 ``__post_init__`` 会调用；约束 batch 仅一维、non_tensor 为 numpy 且 batch 维对齐。
         """
         if self.batch is not None:
             assert len(self.batch.batch_size) == 1, "only support num_batch_dims=1"
@@ -477,7 +491,12 @@ class DataProto:
 
     @classmethod
     def from_single_dict(cls, data: dict[str, torch.Tensor | np.ndarray], meta_info=None, auto_padding=False):
-        """Create a DataProto from a dict of tensors and non_tensors"""
+        """把 **单个 collate 后的 batch dict** 拆成 TensorDict + non_tensor_batch。
+
+        【中文】与 ``rl_dataset.collate_fn`` 输出直接对接：``torch.Tensor`` → ``batch``；
+        ``np.ndarray``（含 ``dtype=object``）→ ``non_tensor_batch``。其它类型立即 ``ValueError``。
+        内部转调 ``from_dict``，统一校验 batch 维一致性与 ``auto_padding`` 元信息。
+        """
         tensors = {}
         non_tensors = {}
 
@@ -500,9 +519,17 @@ class DataProto:
         num_batch_dims=1,
         auto_padding=False,
     ):
-        """Create a DataProto from a dict of tensors. This assumes that
-        1. All the tensor in tensors have the same dim0
-        2. Only dim0 is the batch dim
+        """由已分好类的 ``tensors`` / ``non_tensors`` 构造 ``DataProto``。
+
+        【中文】
+        1. 所有 tensor 的前 ``num_batch_dims`` 维必须一致（通常为 batch 维）。
+        2. 带 ``non_tensors`` 时仅支持 ``num_batch_dims==1``（与 ``check_consistency`` 一致）。
+        3. ``non_tensors`` 里非 ndarray 的值会 ``np.array(..., dtype=object)`` 包一层。
+
+        Args:
+            tensors: 键 → 张量，将装入 ``TensorDict``。
+            non_tensors: 键 → 每行对象数组。
+            meta_info: 全局元数据；``auto_padding=True`` 时会写入自动 padding 标记键。
         """
 
         assert num_batch_dims > 0, "num_batch_dims must be greater than zero"
@@ -597,14 +624,19 @@ class DataProto:
         return self
 
     def select(self, batch_keys=None, non_tensor_batch_keys=None, meta_info_keys=None, deepcopy=False) -> "DataProto":
-        """Select a subset of the DataProto via batch_keys and meta_info_keys
+        """按 **键名** 取子集，返回 **新** DataProto（默认浅拷贝 ``non_tensor_batch`` / ``meta_info``）。
+
+        【中文】``batch_keys`` → ``TensorDict.select``；``non_tensor_batch_keys`` → 字典过滤；
+        ``meta_info_keys`` → 字典过滤。``deepcopy=True`` 时对后两者深拷贝，避免子集与原对象共享可变嵌套结构。
 
         Args:
-            batch_keys (list, optional): a list of strings indicating the keys in batch to select
-            meta_info_keys (list, optional): a list of keys indicating the meta info to select
+            batch_keys: batch 中要保留的字段名列表；``None`` 表示整包 batch。
+            non_tensor_batch_keys: non_tensor 中要保留的键；``None`` 表示全部。
+            meta_info_keys: meta 中要保留的键；``None`` 表示全部。
+            deepcopy: 是否对 non_tensor_batch 与 meta_info 深拷贝。
 
         Returns:
-            DataProto: the DataProto with the selected batch_keys and meta_info_keys
+            新的 DataProto 实例。
         """
         # TODO (zhangchi.usc1992) whether to copy
         if batch_keys is not None:
@@ -633,13 +665,16 @@ class DataProto:
 
     def select_idxs(self, idxs):
         """
-        Select specific indices from the DataProto.
+        按 **行下标** 或 **布尔掩码** 取子 batch，返回新 DataProto。
+
+        【中文】``batch`` 用 ``tensor[idxs_torch]``；``non_tensor_batch`` 用 numpy 高级索引 ``val[idxs_np]``。
+        布尔掩码时 ``batch_size`` 为 ``True`` 的个数。``meta_info`` **共享引用**（与 ``slice`` 一致），修改会影响逻辑上的「父 batch」若仍持有同一 dict。
 
         Args:
-            idxs (torch.Tensor or numpy.ndarray or list): Indices to select
+            idxs: list / ``np.ndarray`` / ``torch.Tensor``；bool 或整型下标。
 
         Returns:
-            DataProto: A new DataProto containing only the selected indices
+            子集 DataProto。
         """
         if isinstance(idxs, list):
             idxs = torch.tensor(idxs)
@@ -673,16 +708,18 @@ class DataProto:
 
     def slice(self, start=None, end=None, step=None):
         """
-        Slice the DataProto and return a new DataProto object.
-        This is an improved version of direct slicing which returns a DataProtoItem.
+        Python 风格 ``start:end:step`` 切片，返回 **DataProto**（非 ``DataProtoItem``）。
+
+        【中文】等价于 ``self[start:end:step]`` 当索引为 slice 时的路径；tensor 与 numpy 两侧用同一 ``slice`` 对象索引。
+        与 ``data_proto[i]``（``i`` 为 int）返回单条 ``DataProtoItem`` 区分。
 
         Args:
-            start (int, optional): Start index. Defaults to None (start from beginning).
-            end (int, optional): End index (exclusive). Defaults to None (go to end).
-            step (int, optional): Step size. Defaults to None (step=1).
+            start: 起始下标；``None`` 表示从头。
+            end: 结束下标（开区间）；``None`` 表示到尾。
+            step: 步长；``None`` 表示 1。
 
         Returns:
-            DataProto: A new DataProto containing the sliced data
+            切片后的新 DataProto。
 
         Examples:
             # Using the slice method directly
@@ -718,14 +755,18 @@ class DataProto:
         return type(self)(batch=sliced_batch, non_tensor_batch=sliced_non_tensor, meta_info=self.meta_info)
 
     def pop(self, batch_keys=None, non_tensor_batch_keys=None, meta_info_keys=None) -> "DataProto":
-        """Pop a subset of the DataProto via `batch_keys` and `meta_info_keys`
+        """从 **self 上删除** 指定键，把这些键组装成 **新** DataProto 返回；self 被原地修改。
+
+        【中文】与 ``dict.pop`` 类似但批量：缺省列表视为空。被 pop 的 tensor 从 ``self.batch`` 移除，
+        若需保留原对象请先 ``select`` 拷贝。常用于把 ``rm_scores`` 等从 batch 拆出再 ``batch.pop(...)``。
 
         Args:
-            batch_keys (list, optional): a list of strings indicating the keys in batch to pop
-            meta_info_keys (list, optional): a list of keys indicating the meta info to pop
+            batch_keys: 要从 batch 移除并放入返回值的键列表。
+            non_tensor_batch_keys: 同上，non_tensor 域。
+            meta_info_keys: 同上，meta 域。
 
         Returns:
-            DataProto: the DataProto with the poped batch_keys and meta_info_keys
+            仅含被弹出字段的新 DataProto。
         """
         if batch_keys is None:
             batch_keys = []
@@ -752,7 +793,9 @@ class DataProto:
 
     def rename(self, old_keys=None, new_keys=None) -> "DataProto":
         """
-        Note that this function only rename the key in the batch
+        **原地**重命名 ``batch`` 内 TensorDict 的键（不影响 ``non_tensor_batch`` / ``meta_info``）。
+
+        【中文】底层 ``rename_key_``；``old_keys`` / ``new_keys`` 可为 str 或等长 list。
         """
 
         def validate_input(keys):
@@ -778,18 +821,20 @@ class DataProto:
         return self
 
     def union(self, other: "DataProto") -> "DataProto":
-        """Union with another DataProto. Union batch and meta_info separately.
-        Throw an error if
+        """**原地**合并 ``other`` 的字段到 ``self``（batch / non_tensor_batch / meta_info）。
 
-        - there are conflict keys in batch and they are not equal
-        - the batch size of two data batch is not the same
-        - there are conflict keys in meta_info and they are not the same.
+        【中文】典型用法：prompt batch ∪ rollout 生成的 ``responses``、logprob、RM 分数等。
+        - ``batch``：``union_tensor_dict``，同名键 tensor 必须 ``equal``。
+        - ``non_tensor_batch``：``union_numpy_dict``，规则类似。
+        - ``meta_info``：``union_two_dict``，冲突键值必须相等。
+
+        【前提】两侧 batch 第 0 维长度相同；否则 tensor dict 侧会先断言失败。
 
         Args:
-            other (DataProto): another DataProto to union
+            other: 另一块同 batch 大小的 DataProto。
 
         Returns:
-            DataProto: the DataProto after union
+            self（便于链式调用）。
         """
         self.batch = union_tensor_dict(self.batch, other.batch)
         self.non_tensor_batch = union_numpy_dict(self.non_tensor_batch, other.non_tensor_batch)
@@ -797,20 +842,24 @@ class DataProto:
         return self
 
     def make_iterator(self, mini_batch_size, epochs, seed=None, dataloader_kwargs=None):
-        r"""Make an iterator from the DataProto. This is built upon that TensorDict can be used as a normal Pytorch
-        dataset. See https://pytorch.org/tensordict/stable/tutorials/data_fashion for more details.
+        r"""在 **已有** DataProto（TensorDict-backed Dataset）上建 DataLoader，返回多 epoch 迭代器。
 
+        【中文】Worker 侧把一大块 DataProto 再切成 PPO mini-batch 时常用：以 ``self`` 为 ``dataset``，
+        ``collate_fn`` 为本文件顶部的 ``collate_fn``，与 ``RLHFDataset`` 堆 batch 行为一致。
+        每个 yield 出的子 DataProto 会执行 ``d.meta_info = self.meta_info``（共享引用），便于读全局步数、温度等。
+
+        【前提】``batch.batch_size[0] % mini_batch_size == 0``；``seed`` 仅作用于 DataLoader 的 ``generator``。
+
+        详见： https://pytorch.org/tensordict/stable/tutorials/data_fashion
 
         Args:
-            mini_batch_size (int): mini-batch size when iterating the dataset. We require that
-                ``batch.batch_size[0] % mini_batch_size == 0``.
-            epochs (int): number of epochs when iterating the dataset.
-            dataloader_kwargs (Any): internally, it returns a DataLoader over the batch. The
-                dataloader_kwargs is the kwargs passed to the DataLoader.
+            mini_batch_size: 每步行数。
+            epochs: 完整遍历 ``self`` 的次数。
+            seed: ``torch.Generator.manual_seed``，用于可复现 shuffle。
+            dataloader_kwargs: 透传 ``DataLoader``（如 ``shuffle``、``num_workers``）。
 
         Returns:
-            Iterator: an iterator that yields a mini-batch data at a time. The total number of iteration
-                steps is ``self.batch.batch_size * epochs // mini_batch_size``
+            迭代器；总步数约为 ``batch_size[0] * epochs // mini_batch_size``（整除时）。
         """
         assert self.batch.batch_size[0] % mini_batch_size == 0, f"{self.batch.batch_size[0]} % {mini_batch_size} != 0"
         # we can directly create a dataloader from TensorDict
@@ -838,19 +887,18 @@ class DataProto:
 
     def is_padding_enabled(self):
         """
-        Check if padding is enabled for the DataProto.
-        Returns:
-            bool: True if padding is enabled, False otherwise.
+        是否启用自动 padding（本实例 meta 或全局 ``DataProtoConfig.auto_padding`` / 环境变量）。
+
+        【中文】为 True 时 ``chunk`` 可不满整除（允许非等长分块逻辑由其它代码配合）；见 ``DataProtoConfig``。
         """
         dataproto_specific_padding = self.meta_info.get(DataProtoConfig.auto_padding_key, False)
         return dataproto_specific_padding or DataProtoConfig.auto_padding
 
     def padding(self, padding_size, padding_candidate=""):
-        """Pad the DataProto by concating with padding_candidate.repeat(padding_size)
+        """**原地**在 batch 尾部扩充 ``padding_size`` 行：取首行或末行作为模板 ``repeat`` 后 ``concat``。
 
-        Args:
-            padding_size (int): the number of repeated padding_candidate
-            padding_candidate: the item to be repeated and appended to the DataProto, only supporting ["first", "last"]
+        【中文】``padding_candidate`` 为 ``"first"`` / ``"last"``（字符串），选 ``select_idxs([0])`` 或 ``[-1]``；
+        与 ``pad_dataproto_to_divisor`` 等配合，用于 DP 对齐。``padding_size==0`` 直接返回。
         """
         if padding_size == 0:
             return
@@ -861,13 +909,16 @@ class DataProto:
         self.non_tensor_batch = padded_dp.non_tensor_batch
 
     def chunk(self, chunks: int) -> list["DataProto"]:
-        """Split the batch among dim=0 into chunks. The meta_info is passed to each DataProto after split.
+        """沿 batch 维切成 **恰好 chunks 段**（默认要求等长，除非 ``is_padding_enabled()``）。
+
+        【中文】有 ``batch`` 时用 ``TensorDict.chunk(dim=0)``；``non_tensor_batch`` 用各段长度算出的
+        ``np.array_split`` 与 tensor 段对齐。每段 **共享** ``self.meta_info`` 引用。用于按 rank 切分 RPC 数据等。
 
         Args:
-            chunks (int): the number of chunks to split on dim=0
+            chunks: 段数；``len(self) % chunks == 0`` 在非 padding 模式下必须成立。
 
         Returns:
-            List[DataProto]: a list of DataProto after splitting
+            长度为 ``chunks`` 的 DataProto 列表。
         """
         if not self.is_padding_enabled():
             assert len(self) % chunks == 0, (
@@ -902,26 +953,32 @@ class DataProto:
         return output
 
     def split(self, split_size: int) -> list["DataProto"]:
-        """Split the batch among dim=0 into chunks. The meta_info is passed to each DataProto after split.
+        """按 **固定行数** ``split_size`` 顺序切块（最后一块可更短）。
+
+        【中文】``[self[i:i+split_size] ...]``；与 ``chunk(总块数)`` 不同，后者要求等长块数。
 
         Args:
-            split_size (int): the size of each split
+            split_size: 每块最大行数。
 
         Returns:
-            List[DataProto]: a list of DataProto after splitting
+            DataProto 列表。
         """
         return [self[i : i + split_size] for i in range(0, len(self), split_size)]
 
     @staticmethod
     def concat(data: list["DataProto"]) -> "DataProto":
-        """Concat a list of DataProto. The batch is concatenated among dim=0.
-        The meta_info is merged, with special handling for metrics from different workers.
+        """将多个 DataProto 在 batch 维 **拼接** 成一个。
+
+        【中文】``batch``：各 ``.batch`` 在 dim=0 ``torch.cat``（需非 None 且结构一致）。
+        ``non_tensor_batch``：同 key 的数组 ``np.concatenate(axis=0)``。
+        ``meta_info``：非 ``metrics`` 键要求各分片值相等；``metrics`` 收集后 ``list_of_dict_to_dict_of_list`` 合并，
+        便于多 worker 指标汇总。返回类型与 ``data[0]`` 相同（或空列表时为 ``DataProto``）。
 
         Args:
-            data (List[DataProto]): list of DataProto
+            data: 待拼接列表，通常来自 ``chunk`` 的逆操作或各 rank 收集结果。
 
         Returns:
-            DataProto: concatenated DataProto
+            拼接后的单个 DataProto。
         """
         batch_lst = []
         for batch in data:
@@ -961,7 +1018,9 @@ class DataProto:
 
     def reorder(self, indices):
         """
-        Note that this operation is in-place
+        **原地**按 ``indices`` 重排 batch 行（如 ``_balance_batch`` 后 DP 对齐）。
+
+        【中文】``self.batch`` 与 ``non_tensor_batch`` 均按同一顺序索引；``meta_info`` 不变。
         """
         indices_np = indices.detach().numpy()
         self.batch = self.batch[indices]
@@ -969,14 +1028,20 @@ class DataProto:
 
     def repeat(self, repeat_times=2, interleave=True):
         """
-        Repeat the batch data a specified number of times.
+        将 batch 维每条样本重复 ``repeat_times`` 次，返回 **新** DataProto（不修改 self）。
+
+        【中文 · GRPO / 多采样】``interleave=True``（默认）时对 **每一行** ``repeat_interleave``：
+        batch ``[a,b,c]`` → ``[a×r, b×r, c×r]``（同一条 prompt 的 r 条样本相邻），便于与 ``rollout.n`` 对齐。
+        ``interleave=False`` 时整块重复：``[a,b,c]`` → ``[a,b,c]`` 接 ``[a,b,c]`` … 共 r 段，语义不同，勿与 GRPO 默认混用。
+
+        【meta_info】浅拷贝引用，与输入共享；若后续要改 meta，需 copy。
 
         Args:
-            repeat_times (int): Number of times to repeat the data.
-            interleave (bool): Whether to interleave the repeated data.
+            repeat_times: 每行重复次数，即 ``rollout.n``。
+            interleave: 是否 ``repeat_interleave``（tensor）/ ``np.repeat``（object 数组）。
 
         Returns:
-            DataProto: A new DataProto with repeated data.
+            扩维后的 DataProto。
         """
         if self.batch is not None:
             if interleave:

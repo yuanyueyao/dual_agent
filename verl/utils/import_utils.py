@@ -14,6 +14,13 @@
 """
 Utilities to check if packages are available.
 We assume package availability won't change during runtime.
+
+【中文 · 本模块两类能力】
+1. **可选依赖探测**：``is_vllm_available`` 等用 ``find_spec`` 缓存结果，避免 import 重包拖慢启动。
+2. **按路径加载用户代码**：``load_module`` 支持 ``pkg://`` 与 ``file://``；``load_extern_object`` 再 ``getattr`` 取类/函数；
+   ``load_class_from_fqn`` 用「模块路径.类名」标准 FQN。课程学习采样器、``data.custom_cls``、部分 recipe 依赖此链路。
+
+【安全提示】``file://`` 会执行磁盘上任意 Python 文件，仅在信任的配置来源下使用。
 """
 
 import importlib
@@ -26,6 +33,7 @@ from typing import Optional
 
 @cache
 def is_megatron_core_available():
+    """【中文】是否安装 ``megatron.core``；未安装则 Megatron 策略不可用。"""
     try:
         mcore_spec = importlib.util.find_spec("megatron.core")
     except ModuleNotFoundError:
@@ -35,6 +43,7 @@ def is_megatron_core_available():
 
 @cache
 def is_vllm_available():
+    """【中文】是否安装 vLLM；影响 rollout 后端选择与部分工具函数。"""
     try:
         vllm_spec = importlib.util.find_spec("vllm")
     except ModuleNotFoundError:
@@ -44,6 +53,7 @@ def is_vllm_available():
 
 @cache
 def is_sglang_available():
+    """【中文】是否安装 SGLang；与 vLLM 同为推理引擎可选后端。"""
     try:
         sglang_spec = importlib.util.find_spec("sglang")
     except ModuleNotFoundError:
@@ -53,6 +63,7 @@ def is_sglang_available():
 
 @cache
 def is_nvtx_available():
+    """【中文】NVIDIA NVTX 标记；用于性能分析可选依赖。"""
     try:
         nvtx_spec = importlib.util.find_spec("nvtx")
     except ModuleNotFoundError:
@@ -62,6 +73,7 @@ def is_nvtx_available():
 
 @cache
 def is_trl_available():
+    """【中文】是否安装 TRL；部分算法或示例依赖。"""
     try:
         trl_spec = importlib.util.find_spec("trl")
     except ModuleNotFoundError:
@@ -70,6 +82,7 @@ def is_trl_available():
 
 
 def import_external_libs(external_libs=None):
+    """【中文】按字符串模块名列表 ``importlib.import_module``，失败则抛异常；用于 runtime_env 或插件预加载。"""
     if external_libs is None:
         return
     if not isinstance(external_libs, list):
@@ -85,20 +98,19 @@ FILE_PATH_PREFIX = "file://"
 
 
 def load_module(module_path: str, module_name: Optional[str] = None) -> object:
-    """Load a module from a path.
+    """从 ``pkg://`` 包路径或 ``file://``/绝对路径加载 Python **模块**（非类）。
+
+    【pkg://】去掉前缀后把 ``/`` 换成 ``.``，再 ``importlib.import_module``；与已安装的 verl 包布局绑定。
+
+    【file://】``spec_from_file_location`` + ``exec_module``；未传 ``module_name`` 时用 hash 路径生成唯一名，
+    避免多文件加载撞名。若传入 ``module_name`` 且 ``sys.modules`` 已有同名 **不同** 模块，抛 ``RuntimeError``。
 
     Args:
-        module_path (str):
-            The path to the module. Either
-                - `pkg_path`, e.g.,
-                    - "pkg://verl.utils.dataset.rl_dataset"
-                    - "pkg://verl/utils/dataset/rl_dataset"
-                - or `file_path` (absolute or relative), e.g.,
-                    - "file://verl/utils/dataset/rl_dataset.py"
-                    - "/path/to/verl/utils/dataset/rl_dataset.py"
-        module_name (str, optional):
-            The name of the module to added to ``sys.modules``. If not provided, the module will not be added,
-                thus will not be cached and directly ``import``able.
+        module_path: 见上文两种前缀约定。
+        module_name: 写入 ``sys.modules`` 的键；省略则不在全局注册。
+
+    Returns:
+        已执行完的 ``module`` 对象。
     """
     if not module_path:
         return None
@@ -182,12 +194,16 @@ def deprecated(replacement: str = ""):
 
 
 def load_extern_object(module_path: str, object_name: str) -> object:
-    """Load an object from a module path.
+    """``load_module`` 后取属性；用于 YAML 里的 ``path`` + ``name``（类名、函数名、常量均可）。
+
+    【常见用途】``get_dataset_class``、``create_rl_sampler`` 的课程学习类、AgentLoop 插件等。
 
     Args:
-        module_path (str): See :func:`load_module`.
-        object_name (str):
-            The name of the object to load with ``getattr(module, object_name)``.
+        module_path: 传给 :func:`load_module`。
+        object_name: 模块内属性名；不存在则 ``AttributeError``。
+
+    Returns:
+        任意 Python 对象（通常是 ``type`` 即类）。
     """
     module = load_module(module_path)
 
@@ -198,7 +214,9 @@ def load_extern_object(module_path: str, object_name: str) -> object:
 
 
 def load_class_from_fqn(fqn: str, description: str = "class") -> type:
-    """Load a class from its fully qualified name.
+    """用「最后一个点」分割模块与类名：``a.b.Class`` → ``importlib.import_module("a.b")`` + ``getattr(..., "Class")``。
+
+    【与 load_extern_object 区别】FQN 必须是 ``包.模块.类`` 标准 import 路径；不支持 ``file://``。
 
     Args:
         fqn: Fully qualified class name (e.g., 'mypackage.module.ClassName').

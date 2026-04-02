@@ -2,66 +2,178 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """
-双智能体 Recipe 的 ``TaskRunner``：把官方编排流程里的 Trainer 类替换为自定义子类。
-
-【为何用「临时改 main_ppo 模块全局名」】
-``verl.trainer.main_ppo.TaskRunner.run`` 源码里直接写 ``trainer = RayPPOTrainer(...)``，
-其中的 ``RayPPOTrainer`` 在 **main_ppo 模块的全局命名空间** 解析。
-在 ``super().run(config)`` 前后把 ``main_ppo.RayPPOTrainer`` 换成
-``MinimalDualAgentRayPPOTrainer``，即可 **零复制** 复用整段 ``run`` 逻辑；
-上游更新 ``run`` 时你也自动继承其行为，只需维护本文件与 ``dual_trainer``。
-
-【线程与进程】
-每个 Ray TaskRunner Actor 在独立进程里执行一次 ``run``；patch 仅在该进程、该次调用内有效，
-``finally`` 恢复后不会影响其它 Worker。
+双智能体 Recipe 的 ``TaskRunner``：扩展资源池、注册 ``ActorRolloutB``；按配置选择 Trainer 类。
 """
 
 from __future__ import annotations
 
+import os
+import socket
+
+import ray
+from omegaconf import OmegaConf
+
+from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.main_ppo import TaskRunner
+from verl.trainer.ppo.utils import need_critic, need_reference_policy
+from verl.utils.config import validate_config
+
+from recipe.dual_agent.config_prepare import prepare_dual_agent_config
+from recipe.dual_agent.roles import DualAgentRole
+
+
+def _dual_agent_enabled(config) -> bool:
+    return bool(OmegaConf.select(config, "dual_agent.enabled", default=False))
 
 
 class DualAgentTaskRunner(TaskRunner):
-    """
-    继承官方 ``TaskRunner``，仅改变「最后构造的 Trainer 类型」。
+    """在官方 TaskRunner 上增加 ``actor_b_pool`` 与第二套 ActorRollout Worker 登记。"""
 
-    基类提供的 ``add_actor_rollout_worker`` / ``add_critic_worker`` /
-    ``init_resource_pool_mgr`` 等仍按原样填充 ``role_worker_mapping`` 与 ``mapping``；
-    将来为智能体 B 增加第二资源池时，可在此子类中 override 相应方法，或新增
-    ``add_actor_b_rollout_worker`` 并在 ``run`` 里手动调用（那时可去掉 patch，显式 ``Trainer(...)``）。
-    """
+    def add_actor_rollout_worker_b(self, config):
+        """登记智能体 B 的 Workers（与 A 同类 ``ray.remote`` 封装，映射到 ``actor_b_pool``）。"""
+        if not _dual_agent_enabled(config):
+            return
+        use_legacy = config.trainer.get("use_legacy_worker_impl", "auto")
+        if use_legacy == "disable":
+            from verl.workers.engine_workers import ActorRolloutRefWorker
+
+            worker_cls = ActorRolloutRefWorker
+        elif config.actor_rollout_ref.actor.strategy in {"fsdp", "fsdp2"}:
+            from verl.workers.fsdp_workers import AsyncActorRolloutRefWorker
+
+            worker_cls = AsyncActorRolloutRefWorker
+        elif config.actor_rollout_ref.actor.strategy == "megatron":
+            from verl.workers.megatron_workers import AsyncActorRolloutRefWorker
+
+            worker_cls = AsyncActorRolloutRefWorker
+        elif config.actor_rollout_ref.actor.strategy in {"veomni", "torchtitan"}:
+            raise NotImplementedError(
+                f"{config.actor_rollout_ref.actor.strategy} does not support dual_agent actor_b worker registration here"
+            )
+        else:
+            raise NotImplementedError
+        self.role_worker_mapping[DualAgentRole.ActorRolloutB] = ray.remote(worker_cls)
+        self.mapping[DualAgentRole.ActorRolloutB] = "actor_b_pool"
+
+    def init_resource_pool_mgr(self, config):
+        """在 ``global_pool`` / ``reward_pool`` / ``teacher_pool`` 之外可选增加 ``actor_b_pool``。"""
+        from verl.trainer.ppo.ray_trainer import ResourcePoolManager
+
+        global_pool_id = "global_pool"
+        resource_pool_spec = {
+            global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+        }
+
+        if config.reward.reward_model.enable_resource_pool:
+            if config.reward.reward_model.n_gpus_per_node <= 0:
+                raise ValueError("config.reward.reward_model.n_gpus_per_node must be greater than 0")
+            if config.reward.reward_model.nnodes <= 0:
+                raise ValueError("config.reward.reward_model.nnodes must be greater than 0")
+            reward_pool = [config.reward.reward_model.n_gpus_per_node] * config.reward.reward_model.nnodes
+            resource_pool_spec["reward_pool"] = reward_pool
+        else:
+            config.reward.reward_model.nnodes = config.trainer.nnodes
+            config.reward.reward_model.n_gpus_per_node = config.trainer.n_gpus_per_node
+
+        distillation_config = config.get("distillation")
+        if is_distillation_enabled(distillation_config):
+            if distillation_config.teacher_model.enable_resource_pool:
+                if distillation_config.teacher_model.n_gpus_per_node <= 0:
+                    raise ValueError("config.distillation.teacher_model.n_gpus_per_node must be greater than 0")
+                if distillation_config.teacher_model.nnodes <= 0:
+                    raise ValueError("config.distillation.teacher_model.nnodes must be greater than 0")
+                teacher_pool = [
+                    distillation_config.teacher_model.n_gpus_per_node
+                ] * distillation_config.teacher_model.nnodes
+                resource_pool_spec["teacher_pool"] = teacher_pool
+            else:
+                distillation_config.teacher_model.nnodes = config.trainer.nnodes
+                distillation_config.teacher_model.n_gpus_per_node = config.trainer.n_gpus_per_node
+
+        if _dual_agent_enabled(config):
+            ng = int(config.dual_agent.actor_b_n_gpus_per_node)
+            nn = int(config.dual_agent.actor_b_nnodes)
+            if ng <= 0:
+                raise ValueError("config.dual_agent.actor_b_n_gpus_per_node must be greater than 0")
+            if nn <= 0:
+                raise ValueError("config.dual_agent.actor_b_nnodes must be greater than 0")
+            resource_pool_spec["actor_b_pool"] = [ng] * nn
+
+        return ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
 
     def run(self, config) -> None:
-        """
-        Ray Actor 入口：与 ``main_ppo.TaskRunner.run`` 流程相同，但 Trainer 使用 recipe 子类。
+        from pprint import pprint
 
-        Args:
-            config (omegaconf.DictConfig):
-                已由 Driver 侧 ``OmegaConf.resolve`` 解析的配置；含 ``trainer``、``data``、
-                ``actor_rollout_ref``、``ray_kwargs`` 等。注意：本方法开头仍会再次
-                ``OmegaConf.resolve(config)``（与父类一致）。
+        from verl.utils.fs import copy_to_local
 
-        Returns:
-            None。训练在 ``trainer.fit()`` 内跑完；异常向上抛给 ``ray.get``。
+        from verl.trainer.main_ppo import create_rl_dataset, create_rl_sampler
 
-        Raises:
-            与父类相同：如 ``validate_config`` 失败、资源池不足、Worker 初始化失败等。
-        """
-        # 延迟 import：减少 Ray worker 进程在 import 本模块时的依赖链长度
-        import verl.trainer.main_ppo as main_ppo_mod
+        prepare_dual_agent_config(config)
 
+        from recipe.dual_agent.dual_grpo_trainer import DualAgentGRPORayPPOTrainer
         from recipe.dual_agent.dual_trainer import MinimalDualAgentRayPPOTrainer
 
-        # _orig_trainer_cls：保存 main_ppo 模块里当前的 RayPPOTrainer 引用（通常为 ray_trainer.RayPPOTrainer）
-        _orig_trainer_cls = main_ppo_mod.RayPPOTrainer
-        # 将模块全局 RayPPOTrainer 临时指向本 recipe 的 MinimalDualAgentRayPPOTrainer
-        main_ppo_mod.RayPPOTrainer = MinimalDualAgentRayPPOTrainer
-        try:
-            # super().run(config)：
-            #   参数 config 同上；
-            #   行为：与官方 TaskRunner.run 完全一致（add_*_worker、validate_config、建 tokenizer/dataset、
-            #         trainer = RayPPOTrainer(...) 实际构造的是上面的子类、init_workers()、fit()）。
-            super().run(config)
-        finally:
-            # 无论 run 成功或异常，都恢复 main_ppo.RayPPOTrainer，避免其它代码 import 后看到错误类
-            main_ppo_mod.RayPPOTrainer = _orig_trainer_cls
+        TrainerCls = DualAgentGRPORayPPOTrainer if _dual_agent_enabled(config) else MinimalDualAgentRayPPOTrainer
+
+        print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
+        pprint(OmegaConf.to_container(config, resolve=True))
+        OmegaConf.resolve(config)
+
+        actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
+        self.add_actor_rollout_worker_b(config)
+        self.add_critic_worker(config)
+        self.add_reward_model_resource_pool(config)
+        self.add_teacher_model_resource_pool(config)
+        self.add_ref_policy_worker(config, actor_rollout_cls)
+
+        validate_config(
+            config=config,
+            use_reference_policy=need_reference_policy(config),
+            use_critic=need_critic(config),
+        )
+
+        local_path = copy_to_local(
+            config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
+        )
+        from verl.utils import hf_processor, hf_tokenizer
+
+        trust_remote_code = config.data.get("trust_remote_code", False)
+        tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+        processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
+
+        resource_pool_manager = self.init_resource_pool_mgr(config)
+
+        from verl.utils.dataset.rl_dataset import collate_fn
+
+        train_dataset = create_rl_dataset(
+            config.data.train_files,
+            config.data,
+            tokenizer,
+            processor,
+            is_train=True,
+            max_samples=config.data.get("train_max_samples", -1),
+        )
+        val_dataset = create_rl_dataset(
+            config.data.val_files,
+            config.data,
+            tokenizer,
+            processor,
+            is_train=False,
+            max_samples=config.data.get("val_max_samples", -1),
+        )
+        train_sampler = create_rl_sampler(config.data, train_dataset)
+
+        trainer = TrainerCls(
+            config=config,
+            tokenizer=tokenizer,
+            processor=processor,
+            role_worker_mapping=self.role_worker_mapping,
+            resource_pool_manager=resource_pool_manager,
+            ray_worker_group_cls=ray_worker_group_cls,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+            collate_fn=collate_fn,
+            train_sampler=train_sampler,
+        )
+        trainer.init_workers()
+        trainer.fit()

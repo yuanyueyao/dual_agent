@@ -14,7 +14,10 @@
 # limitations under the License.
 
 # -*- coding: utf-8 -*-
-"""File-system agnostic IO APIs"""
+"""File-system agnostic IO APIs.
+
+【中文】统一本地路径与 ``hdfs://`` 前缀的拷贝、缓存与目录校验；训练入口拉模型/数据时常经 ``copy_to_local``。
+"""
 
 import hashlib
 import os
@@ -34,11 +37,7 @@ _HDFS_PREFIX = "hdfs://"
 def is_non_local(path):
     """Check if a path is a non-local (HDFS) path.
 
-    Args:
-        path (str): The path to check.
-
-    Returns:
-        bool: True if the path is an HDFS path, False otherwise.
+    【中文】仅以 ``hdfs://`` 前缀判断；普通本地路径或 HuggingFace ID 视为非 HDFS（后者在 ``copy_to_local`` 另有分支）。
     """
     return path.startswith(_HDFS_PREFIX)
 
@@ -46,30 +45,15 @@ def is_non_local(path):
 def md5_encode(path: str) -> str:
     """Generate an MD5 hash of a path string.
 
-    This function is used to create unique identifiers for paths, typically
-    for creating cache directories or lock files.
-
-    Args:
-        path (str): The path to encode.
-
-    Returns:
-        str: The hexadecimal MD5 hash of the path.
+    【中文】同一 HDFS 路径总映射到同一子目录名，避免不同数据集 basename 冲突；也用于锁文件名。
     """
     return hashlib.md5(path.encode()).hexdigest()
 
 
 def get_local_temp_path(hdfs_path: str, cache_dir: str) -> str:
     """Generate a unique local cache path for an HDFS resource.
-    Creates a MD5-hashed subdirectory in cache_dir to avoid name conflicts,
-    then returns path combining this subdirectory with the HDFS basename.
 
-    Args:
-        hdfs_path (str): Source HDFS path to be cached
-        cache_dir (str): Local directory for storing cached files
-
-    Returns:
-        str: Absolute local filesystem path in format:
-            {cache_dir}/{md5(hdfs_path)}/{basename(hdfs_path)}
+    【中文】结构 ``cache_dir / md5(hdfs_path) / basename``，保证多源路径隔离。
     """
     # make a base64 encoding of hdfs_path to avoid directory conflict
     encoded_hdfs_path = md5_encode(hdfs_path)
@@ -80,12 +64,7 @@ def get_local_temp_path(hdfs_path: str, cache_dir: str) -> str:
 
 
 def verify_copy(src: str, dest: str) -> bool:
-    """
-    verify the copy of src to dest by comparing their sizes and file structures.
-
-    return:
-        bool: True if the copy is verified, False otherwise.
-    """
+    """【中文】比对文件大小或目录下相对路径集合，判断缓存是否与源一致（用于跳过重复拷贝）。"""
     if not os.path.exists(src):
         return False
     if not os.path.exists(dest):
@@ -139,9 +118,7 @@ def verify_copy(src: str, dest: str) -> bool:
 
 
 def copy_to_shm(src: str):
-    """
-    Load the model into   /dev/shm   to make the process of loading the model multiple times more efficient.
-    """
+    """【中文】把已下载的模型目录/文件再拷到 ``/dev/shm`` 下按路径 hash 的子目录，多进程重复读盘时更快（注意内存占用）。"""
     shm_model_root = "/dev/shm/verl-cache/"
     src_abs = os.path.abspath(os.path.normpath(src))
     dest = os.path.join(shm_model_root, hashlib.md5(src_abs.encode("utf-8")).hexdigest())
@@ -162,6 +139,7 @@ def copy_to_shm(src: str):
 
 
 def _record_directory_structure(folder_path):
+    """【中文】在目录内写 ``.directory_record.txt``，记录相对路径清单，供后续增量校验。"""
     record_file = os.path.join(folder_path, ".directory_record.txt")
     with open(record_file, "w") as f:
         for root, dirs, files in os.walk(folder_path):
@@ -176,6 +154,7 @@ def _record_directory_structure(folder_path):
 
 
 def _check_directory_structure(folder_path, record_file):
+    """【中文】遍历当前目录与 ``.directory_record.txt`` 中记录是否一致，检测不完整拷贝。"""
     if not os.path.exists(record_file):
         return False
     existing_entries = set()
@@ -207,6 +186,8 @@ def copy_to_local(
 
     Returns:
         str: Local filesystem path to copied resource
+
+    【中文】先落地到 cache_dir（HDFS 经 FileLock 防并发）；``use_shm`` 时再拷到内存盘；若路径不存在会尝试 HF snapshot（兼容把 ID 当路径传入的情况）。
     """
     # Save to a local path for persistence.
     local_path = copy_local_path_from_hdfs(src, cache_dir, filelock, verbose, always_recopy)
@@ -232,7 +213,10 @@ def copy_to_local(
 def copy_local_path_from_hdfs(
     src: str, cache_dir=None, filelock=".file.lock", verbose=False, always_recopy=False
 ) -> str:
-    """Deprecated. Please use copy_to_local instead."""
+    """Deprecated. Please use copy_to_local instead.
+
+    【中文】HDFS：文件锁 + 缓存路径；目录会写结构记录并在不完整时整目录重拉。非 HDFS 直接返回 ``src``。
+    """
     from filelock import FileLock
 
     assert src[-1] != "/", f"Make sure the last char in src is not / because it will cause error. Got {src}"
@@ -275,12 +259,9 @@ def copy_local_path_from_hdfs(
 
 
 def local_mkdir_safe(path):
-    """_summary_
-    Thread-safe directory creation function that ensures the directory is created
-    even if multiple processes attempt to create it simultaneously.
+    """Thread-safe directory creation across processes.
 
-    Args:
-        path (str): The path to create a directory at.
+    【中文】用 tempfile 下按 path hash 命名的 FileLock 串行化 ``makedirs``；抢锁失败仍会尝试创建，降低多进程写 ckpt 目录时的竞态。
     """
 
     from filelock import FileLock

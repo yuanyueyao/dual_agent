@@ -17,6 +17,7 @@ import os
 
 from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
+# 【中文】传给 ray.init(runtime_env=...) 的默认环境变量；会下发到 **所有** Worker Actor 子进程
 PPO_RAY_RUNTIME_ENV = {
     "env_vars": {
         "TOKENIZERS_PARALLELISM": "true",
@@ -39,6 +40,8 @@ def get_ppo_ray_runtime_env():
     """
     A filter function to return the PPO Ray runtime environment.
     To avoid repeat of some environment variables that are already set.
+
+    【中文】若当前 shell 已设置某变量，则不再写入 runtime_env，避免覆盖用户显式配置。
     """
     working_dir = (
         json.loads(os.environ.get(RAY_JOB_CONFIG_JSON_ENV_VAR, "{}")).get("runtime_env", {}).get("working_dir", None)

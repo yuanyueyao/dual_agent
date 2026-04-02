@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-The main entry point to run the PPO algorithm
+Legacy **Megatron-Core** 路线下的 **Ray Worker** 实现（张量并行、流水线并行等）。
+
+【中文】非 ``main_ppo`` 入口；当 ``strategy == "megatron"`` 且走 legacy Worker 时，由 ``TaskRunner`` 注册本模块中的
+``AsyncActorRolloutRefWorker`` 等。依赖 ``megatron.core.parallel_state``；与 ``verl.workers.actor.megatron_actor``、
+checkpoint、router replay 等工具模块协同。新引擎用户见 ``verl.workers.engine_workers``。
 """
 
 import datetime

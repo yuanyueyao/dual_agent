@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Utils for tokenization."""
+"""Utils for tokenization.
+
+【中文】统一从本地/HF 路径加载 ``AutoTokenizer`` / ``AutoProcessor``；Dataset 与 Worker 共用。
+多模态 processor 需挂 ``get_rope_index`` 等时在此按模型类型补丁；纯文本模型 processor 为 ``None``，只用 ``hf_tokenizer``。
+"""
 
 import types
 import warnings
@@ -22,8 +26,8 @@ __all__ = ["hf_tokenizer", "hf_processor", "normalize_token_ids"]
 def normalize_token_ids(tokenized_output) -> list[int]:
     """Normalize tokenizer outputs into a flat ``list[int]``.
 
-    This handles Transformers 4/5 differences where ``apply_chat_template(tokenize=True)``
-    may return either ``list[int]`` or a ``BatchEncoding``/mapping with ``input_ids``.
+    【中文】兼容 chat_template 直接返回 list、或 dict/BatchEncoding 里 ``input_ids``、或嵌套 list/tensor；
+    最终得到 Python ``int`` 列表，供后处理与 mask 对齐。
     """
 
     token_ids = tokenized_output
@@ -59,9 +63,7 @@ def normalize_token_ids(tokenized_output) -> list[int]:
 def set_pad_token_id(tokenizer):
     """Set pad_token_id to eos_token_id if it is None.
 
-    Args:
-        tokenizer (transformers.PreTrainedTokenizer): The tokenizer to be set.
-
+    【中文】不少因果 LM 未设 pad；RL 里 batch padding 需要有效 pad_token_id，否则与 loss mask 易错位。
     """
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -72,18 +74,9 @@ def set_pad_token_id(tokenizer):
 
 
 def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kwargs):
-    """Create a huggingface pretrained tokenizer which correctness handles eos and pad tokens.
+    """Create a HuggingFace pretrained tokenizer; optionally fix pad/eos for known tokenizer quirks.
 
-    Args:
-
-        name (str): The name of the tokenizer.
-        correct_pad_token (bool): Whether to correct the pad token id.
-        correct_gemma2 (bool): Whether to correct the gemma2 tokenizer.
-
-    Returns:
-
-        transformers.PreTrainedTokenizer: The pretrained tokenizer.
-
+    【中文】``name_or_path`` 一般为 ``copy_to_local`` 后的目录或 HF ID；Gemma2-2b-it 单独纠正 eos，避免 RL 里错误截断。
     """
     from transformers import AutoTokenizer
 
@@ -102,15 +95,10 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
 
 
 def hf_processor(name_or_path, **kwargs):
-    """Create a huggingface processor to process multimodal data.
+    """Create a HuggingFace processor for multimodal inputs.
 
-    Args:
-        name_or_path (str): The name of the processor.
-
-    Returns:
-        Optional[transformers.ProcessorMixin]: The pretrained multimodal processor.
-        Returns ``None`` for text-only models (including AutoProcessor fallbacks to
-        tokenizer backends such as ``TokenizersBackend``).
+    【中文】成功时返回带 ``config`` 与（部分架构）补丁后的 ``get_rope_index``；纯文本或仅 tokenizer backend 时返回 ``None``，
+    调用方应仅用 ``hf_tokenizer``。不认识的 Processor 类会 ``ValueError``；加载异常则 warn 并 ``None``。
     """
     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
 
@@ -127,6 +115,7 @@ def hf_processor(name_or_path, **kwargs):
         # Bind vlm model's get_rope_index method to processor
         processor.config = config
         model_class = None
+        # 【中文】各 VLM 的 rope/vision 位置编码逻辑在 Model 类上；绑到 processor 供数据管线与 forward 对齐
         match processor.__class__.__name__:
             case "Qwen2VLProcessor":
                 from transformers.models.qwen2_vl import Qwen2VLModel

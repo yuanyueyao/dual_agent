@@ -14,8 +14,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-PPO Trainer with Ray-based single controller.
-This trainer supports model-agonistic model initialization with huggingface
+PPO Trainer with Ray-based single controller（基于 Ray 单控制器的 PPO 训练器）。
+
+================================================================================
+【架构 · 进程与职责】
+================================================================================
+- **Driver 进程**：本文件中的 ``RayPPOTrainer`` 通常跑在 ``TaskRunner`` 所在进程（CPU）。
+  负责 DataLoader、``DataProto`` 组装、advantage、配置校验、以及通过 ``RayWorkerGroup`` **发 RPC**。
+- **Worker 进程**：各 GPU 上的 Ray Actor，执行 ``generate_sequences``、``update_actor``、``compute_values`` 等。
+- **不在此文件**：具体 FSDP/Megatron/vLLM 实现位于 ``verl.workers.*``；核心 PPO/GRPO 数学在 ``core_algos``。
+
+【本文件主要组成】
+1. 模块级工具：``apply_kl_penalty``、``compute_response_mask``、``compute_advantage``（多在 Driver 上算）。
+2. ``RayPPOTrainer``：``init_workers`` 建 Ray 资源与 WorkerGroup；``fit`` 主循环；``_validate`` 验证集生成+打分。
+3. 与 ``ResourcePoolManager``、``AgentLoopManager``、``RewardLoopManager``、``CheckpointEngineManager`` 编排异步 rollout 与 ckpt。
+
+【数据流摘要】DataLoader → ``DataProto`` →（RPC）rollout / RM / ref / critic → 回到 Driver 算 advantage →（RPC）update。
+================================================================================
 """
 
 import json
@@ -75,20 +90,22 @@ from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_pad
 
 
 def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
-    """Apply KL penalty to the token-level rewards.
+    """在 **token 级奖励** 上减去 KL 惩罚项（ref 与当前策略），得到 ``token_level_rewards``。
 
-    This function computes the KL divergence between the reference policy and current policy,
-    then applies a penalty to the token-level rewards based on this divergence.
+    【中文 · 逻辑】
+    1. ``kld = kl_penalty(old_log_probs, ref_log_prob)``，按 ``response_mask`` 屏蔽 prompt 位置。
+    2. ``token_level_rewards = token_level_scores - beta * kld``，``beta`` 来自 ``kl_ctrl.value``（可自适应）。
+    3. ``kl_ctrl.update(current_kl, n_steps=batch_size)``：用 batch 平均 KL 更新系数（与 TRL PPO 习惯一致）。
+
+    【前提】``algorithm.use_kl_in_reward=True`` 时已算好 ``ref_log_prob``；在 ``fit`` 里于 advantage 之前调用。
 
     Args:
-        data (DataProto): The data containing batched model outputs and inputs.
-        kl_ctrl (core_algos.AdaptiveKLController): Controller for adaptive KL penalty.
-        kl_penalty (str, optional): Type of KL penalty to apply. Defaults to "kl".
+        data: 含 ``old_log_probs``、``ref_log_prob``、``token_level_scores``、``response_mask``。
+        kl_ctrl: 自适应或非自适应 KL 控制器。
+        kl_penalty: 传给 ``core_algos.kl_penalty`` 的变体名（如 ``"kl"``、``"abs"`` 等）。
 
     Returns:
-        tuple: A tuple containing:
-            - The updated data with token-level rewards adjusted by KL penalty
-            - A dictionary of metrics related to the KL penalty
+        (data, metrics)：data 写入 ``token_level_rewards``；metrics 含当前 KL 与系数。
     """
     response_mask = data.batch["response_mask"]
     token_level_scores = data.batch["token_level_scores"]
@@ -117,16 +134,16 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
 
 
 def compute_response_mask(data: DataProto):
-    """Compute the attention mask for the response part of the sequence.
+    """从整条序列的 ``attention_mask`` 中切出 **仅 response 段** 的 mask（与 ``responses`` 长度对齐）。
 
-    This function extracts the portion of the attention mask that corresponds to the model's response,
-    which is used for masking computations that should only apply to response tokens.
+    【中文】假设 ``attention_mask`` 为 prompt+response 拼接；``responses.shape[1]`` 为 response 长度；
+    取 ``attention_mask[:, -response_length:]``。用于 loss / advantage / KL 只在生成 token 上聚合。
 
     Args:
-        data (DataProto): The data containing batched model outputs and inputs.
+        data: 含 ``responses``、``attention_mask``。
 
     Returns:
-        torch.Tensor: The attention mask for the response tokens.
+        ``(batch, response_length)`` 的 mask，与 ``responses`` 逐 token 对齐。
     """
     responses = data.batch["responses"]
     response_length = responses.size(1)
@@ -143,23 +160,26 @@ def compute_advantage(
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
 ) -> DataProto:
-    """Compute advantage estimates for policy optimization.
+    """根据 ``adv_estimator`` 写入 ``advantages`` / ``returns``（**在 Driver 上执行**，无 RPC）。
 
-    This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
-    The advantage estimates are used to guide policy optimization in RL algorithms.
+    【中文 · 分支】
+    - **GAE**：需要 ``values``；``gamma``/``lam``；可选 PF-PPO 重加权。
+    - **GRPO**：按 ``uid`` 分组的全序列 outcome 优势；``norm_adv_by_std_in_grpo`` 控制是否除组内标准差。
+    - **其它**：``core_algos.get_adv_estimator_fn`` 动态分发；可带 ``uid``、``reward_baselines``、GDPO 的 ``non_tensor_batch``、
+      Optimal Token Baseline 的 ``sum_pi_squared`` 等。
+
+    若 batch 尚无 ``response_mask``，会先 ``compute_response_mask``。
 
     Args:
-        data (DataProto): The data containing batched model outputs and inputs.
-        adv_estimator (AdvantageEstimator): The advantage estimator to use (e.g., GAE, GRPO, REINFORCE++).
-        gamma (float, optional): Discount factor for future rewards. Defaults to 1.0.
-        lam (float, optional): Lambda parameter for GAE. Defaults to 1.0.
-        num_repeat (int, optional): Number of times to repeat the computation. Defaults to 1.
-        norm_adv_by_std_in_grpo (bool, optional): Whether to normalize advantages by standard deviation in
-            GRPO. Defaults to True.
-        config (dict, optional): Configuration dictionary for algorithm settings. Defaults to None.
+        data: 已含 ``token_level_rewards``；GAE 还需 ``values``。
+        adv_estimator: 枚举或注册名。
+        gamma / lam: GAE 用。
+        num_repeat: 保留参数；部分估计器可与 ``rollout.n`` 配合。
+        norm_adv_by_std_in_grpo: GRPO 专用。
+        config: ``AlgoConfig``，含 GDPO、PF-PPO 等子配置。
 
     Returns:
-        DataProto: The updated data with computed advantages and returns.
+        原地更新后的 ``data``。
     """
     # Back-compatible with trainers that do not compute response mask in fit
     if "response_mask" not in data.batch.keys():
@@ -233,11 +253,14 @@ def compute_advantage(
 
 
 class RayPPOTrainer:
-    """Distributed PPO trainer using Ray for scalable reinforcement learning.
+    """分布式 PPO/GRPO 等算法的 **编排器**（Driver）；通过 ``RayWorkerGroup`` 驱动多 GPU Worker。
 
-    This trainer orchestrates distributed PPO training across multiple nodes and GPUs,
-    managing actor rollouts, critic training, and reward computation with Ray backend.
-    Supports various model architectures including FSDP, Megatron, vLLM, and SGLang integration.
+    【中文 · 生命周期】
+    1. ``__init__``：保存 config/tokenizer、判断 use_critic/use_rm/ref、建 DataLoader。
+    2. ``init_workers``：申请 PlacementGroup、起 Actor、绑定 ``actor_rollout_wg`` / ``critic_wg``、建 AsyncRollout 与 RM/Teacher。
+    3. ``fit``：每步 生成 → 奖励 → old_log_prob/ref/values → advantage →（RPC）update → 日志/ckpt/验证。
+
+    【当前约束】``hybrid_engine`` 必须为 True（训练与推理引擎混合，如 FSDP actor + vLLM rollout）。
     """
 
     # TODO: support each role have individual ray_worker_group_cls,
@@ -257,28 +280,26 @@ class RayPPOTrainer:
         device_name=None,
     ):
         """
-        Initialize distributed PPO trainer with Ray backend.
-        Note that this trainer runs on the driver process on a single CPU/GPU node.
+        构造 Trainer；**不**在此创建 Ray GPU Actor（``init_workers`` 才创建）。
+
+        【中文】``role_worker_mapping`` 来自 ``TaskRunner``：键为 ``Role``，值为已 ``ray.remote`` 的类。
+        ``resource_pool_manager`` 内含「池名 → 尚未 materialize 的 PG」，与 mapping 一起决定 Worker 落在哪些卡上。
 
         Args:
-            config: Configuration object containing training parameters.
-            tokenizer: Tokenizer used for encoding and decoding text.
-            role_worker_mapping (dict[Role, WorkerType]): Mapping from roles to worker classes.
-            resource_pool_manager (ResourcePoolManager): Manager for Ray resource pools.
-            ray_worker_group_cls (RayWorkerGroup, optional): Class for Ray worker groups. Defaults to RayWorkerGroup.
-            processor: Optional data processor, used for multimodal data
-            train_dataset (Optional[Dataset], optional): Training dataset. Defaults to None.
-            val_dataset (Optional[Dataset], optional): Validation dataset. Defaults to None.
-            collate_fn: Function to collate data samples into batches.
-            train_sampler (Optional[Sampler], optional): Sampler for the training dataset. Defaults to None.
-            device_name (str, optional): Device name for training (e.g., "cuda", "cpu"). Defaults to None.
+            config: 完整 Hydra 配置。
+            tokenizer / processor: 与 Dataset、decode 日志一致。
+            role_worker_mapping: Role → Worker Actor 类。
+            resource_pool_manager: 资源池管理器。
+            ray_worker_group_cls: 一般为 ``RayWorkerGroup``；recipe 可替换。
+            train_dataset / val_dataset / collate_fn / train_sampler: 默认 None 时 ``_create_dataloader`` 内自建。
+            device_name: 覆盖 ``config.trainer.device``（如 cuda/npu）。
         """
 
-        # Store the tokenizer for text processing
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
 
+        # hybrid：训练后端（FSDP/Megatron 等）与 rollout 推理引擎（vLLM/SGLang）并存；非 hybrid 路径未实现
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
 
@@ -308,8 +329,7 @@ class RayPPOTrainer:
             lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
         self.ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
 
-        # define in-reward KL control
-        # kl loss control currently not suppoorted
+        # 奖励里扣 KL（相对 ref）；与 actor loss 里的 kl loss 可同时开，会打 NOTICE
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
 
@@ -322,9 +342,15 @@ class RayPPOTrainer:
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
-        Creates the train and validation dataloaders.
+        构建训练/验证 ``StatefulDataLoader``，并推导 ``total_training_steps``、写回 optimizer 的 ``total_training_steps``。
+
+        【中文 · 要点】
+        - 训练 batch 大小默认 ``gen_batch_size``（无则用 ``train_batch_size``）；与每步生成条数一致。
+        - 验证集常 ``batch_size=len(val_dataset)`` 一次跑全表（或由 ``val_batch_size`` 指定）；推理引擎自行排布显存。
+        - ``total_training_steps``：``len(train_dataloader)*total_epochs``，可被 ``trainer.total_training_steps`` 覆盖；
+          用于 cosine scheduler 等。
         """
-        # TODO: we have to make sure the batch size is divisible by the dp size
+        # TODO: 需保证 batch 与 DP world_size 可整除（否则 dispatch 会断）
         from verl.trainer.main_ppo import create_rl_dataset, create_rl_sampler
 
         if train_dataset is None:
@@ -487,9 +513,18 @@ class RayPPOTrainer:
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
+        """从完整训练 batch 中拆出 **送给 rollout/AgentLoop 的 gen_batch**。
+
+        【中文 · 逻辑】
+        1. ``reward_keys``：生成阶段仍需携带的 non_tensor 字段（数据源、RM 字段、extra_info、uid）。
+        2. ``batch.pop``：从 **副本语义上** 应移除非生成所需字段；当前 ``batch_keys_to_pop`` 为空列表，
+           主要移除非 ``reward_keys`` 的 ``non_tensor_batch``（大字段、工具参数等不进入生成路径）。
+        3. ``gen_batch.non_tensor_batch.update(batch.non_tensor_batch)``：把保留键拷回，供 AgentLoop 内算分用。
+
+        注意：``batch`` 被原地 pop；若后续还要用完整字段，调用方需先 ``clone`` 或控制顺序。
+        """
         reward_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
 
-        # pop those keys for generation
         batch_keys_to_pop = []
         non_tensor_batch_keys_to_pop = set(batch.non_tensor_batch.keys()) - reward_keys
         gen_batch = batch.pop(
@@ -497,15 +532,12 @@ class RayPPOTrainer:
             non_tensor_batch_keys=list(non_tensor_batch_keys_to_pop),
         )
 
-        # For agent loop, we need reward model keys to compute score.
         gen_batch.non_tensor_batch.update(batch.non_tensor_batch)
 
         return gen_batch
 
     def _compute_reward_colocate(self, batch: DataProto) -> tuple[torch.Tensor, dict[str, Any]] | torch.Tensor:
-        """
-        compute reward use colocate reward model
-        """
+        """经 ``RewardLoopManager`` 调度 colocate/独立 RM，返回带 ``rm_scores`` 等的 DataProto（或框架约定结构）。"""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
         batch_reward = self.reward_loop_manager.compute_rm_score(batch)
         return batch_reward
@@ -522,6 +554,19 @@ class RayPPOTrainer:
         return teacher_batch
 
     def _validate(self, merged: bool = False):
+        """验证集：逐 val batch 生成 →（可选）RM 打分 → ``extract_reward`` → 聚合指标。
+
+        【中文 · 流水线】
+        1. ``DataProto.from_single_dict``：与训练侧一致。
+        2. ``repeat(val_kwargs.n)``：与训练时 ``rollout.n`` 类似，多样本验证。
+        3. ``_get_gen_batch`` + ``meta_info``：``validate=True``、温度/do_sample 来自 ``val_kwargs``。
+        4. ``pad_dataproto_to_divisor(agent.num_workers)``：满足异步 agent worker 并行度。
+        5. ``generate_sequences`` → ``unpad``；colocate RM 时 sleep rollout → 算分 → ``update_weights`` 唤醒。
+        6. ``extract_reward``：与训练同一条 reward 管线；再 ``_val_metrics_update`` 或 ``merged`` 返回原始列表供多段合并。
+
+        Args:
+            merged: True 时返回未聚合的字典（供 ``_merge_validation_results`` 多卡合并）。
+        """
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
 
@@ -647,6 +692,7 @@ class RayPPOTrainer:
         return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
 
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
+        """把 ``process_validation_metrics`` 的嵌套 dict 摊平成 ``val-core`` / ``val-aux`` 打点前缀，并附多轮对话 turn 统计。"""
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -674,6 +720,7 @@ class RayPPOTrainer:
         return metric_dict
 
     def _merge_validation_results(self, result_a, result_b):
+        """合并两段验证原始列表（如多进程/多段 val），再调 ``_val_metrics_update`` 得统一 metric dict。"""
         if result_a is None and result_b is None:
             return {}
         if result_a is None:
@@ -703,42 +750,63 @@ class RayPPOTrainer:
         Creates:
         1. Ray resource pools from configuration
         2. Worker groups for each role (actor, critic, etc.)
+
+        【中文 · 与 Ray 的对应关系】
+        1) create_resource_pool()：按 YAML 里各池 GPU 数创建 PlacementGroup（向 Ray 集群占位）。
+        2) resource_pool_to_cls：每个池子上要起哪些「角色类」（已 ray.remote 的类 + 构造参数）。
+        3) create_colocated_worker_cls：若多角色共用一池，合成 **一个** Ray Actor 类，内部 new 多个子 Worker。
+        4) RayWorkerGroup(...).spawn()：得到 actor_rollout_wg、critic_wg 等 **逻辑组**，后续 fit() 里
+           `self.actor_rollout_wg.generate_sequences(...)` 实际是向所有 rank 发 RPC。
+        5) RewardLoopManager / AgentLoopManager：在 Ray Actor 之外再管奖励与异步 rollout 的调度（仍可能起额外 Actor）。
+        6) ``CheckpointEngineManager``：连 ``actor_rollout_wg`` 与 ``rollout_replicas``，负责 sleep/wake、update_weights。
+        7) 末尾 ``sleep_replicas``：便于随后 ``_load_checkpoint`` 在安静状态下灌权重。
         """
+        # 注册 critic 时赋值；新引擎在 spawn 后绑 value_loss 时读取（两段 if use_critic 之间无嵌套，需预声明避免未绑定）
+        orig_critic_cfg = None
+
+        # 按 resource_pool_spec 实例化各 RayResourcePool，并做集群 GPU 粗检（真正 PG.ready 在 WorkerGroup 里）
         self.resource_pool_manager.create_resource_pool()
 
+        # 为每个物理池准备一个「角色名 → RayClassWithInitArgs」表，后续同池多角色会 colocate
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
-        # create actor and rollout
+        # hybrid 路径下 TaskRunner 已注册 ActorRolloutRef 或退化为 ActorRollout；此处取实际枚举键
         actor_role = Role.ActorRolloutRef if Role.ActorRolloutRef in self.role_worker_mapping else Role.ActorRollout
         if self.hybrid_engine:
+            # 从 mapping 解析 actor 落在哪个池（通常为 global_pool）
             actor_rollout_resource_pool = self.resource_pool_manager.get_resource_pool(actor_role)
+            # 封装：remote 类 + actor_rollout_ref 配置 + 蒸馏 + 角色字符串（Worker 内区分 actor/ref/rollout）
             actor_rollout_cls = RayClassWithInitArgs(
                 cls=self.role_worker_mapping[actor_role],
                 config=self.config.actor_rollout_ref,
                 distillation_config=self.config.get("distillation"),
                 role=str(actor_role),
             )
+            # 登记到该池的 class_dict，键用 str(role) 与 spawn(prefix_set) 一致
             self.resource_pool_to_cls[actor_rollout_resource_pool][str(actor_role)] = actor_rollout_cls
         else:
+            # 非 hybrid 的拆分 Actor/Rollout 路径当前未实现
             raise NotImplementedError
 
-        # create critic
+        # --- Critic（GAE 等需要 value；GRPO 常关）---
         if self.use_critic:
+            # Critic 映射到的池（通常与 actor 同为 global_pool）
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.Critic)
 
             from verl.workers.config import CriticConfig
 
+            # OmegaConf → 强类型 CriticConfig（新引擎分支会替换 critic_cfg，故先保留一份供 value_loss）
             critic_cfg: CriticConfig = omega_conf_to_dataclass(self.config.critic)
+            orig_critic_cfg = critic_cfg
 
             if self.use_legacy_worker_impl == "disable":
-                # convert critic_cfg into TrainingWorkerConfig
+                # 新引擎：Critic 也走 TrainingWorker，需把 CriticConfig 转成 TrainingWorkerConfig
                 from verl.workers.engine_workers import TrainingWorkerConfig
-
-                orig_critic_cfg = critic_cfg
                 if orig_critic_cfg.strategy == "fsdp":
                     engine_config: FSDPEngineConfig = orig_critic_cfg.model.fsdp_config
                 else:
                     engine_config: McoreEngineConfig = orig_critic_cfg.megatron
+                # PPO 步内 infer / 训练序列长度上限写入 engine
                 engine_config.infer_max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
                 engine_config.max_token_len_per_gpu = critic_cfg.ppo_max_token_len_per_gpu
 
@@ -753,7 +821,7 @@ class RayPPOTrainer:
             critic_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Critic], config=critic_cfg)
             self.resource_pool_to_cls[resource_pool][str(Role.Critic)] = critic_cls
 
-        # create reference policy if needed
+        # --- 独立 RefPolicy Worker（与 actor 同池则 colocate；LoRA 时 ref_in_actor 不走此分支）---
         if self.use_reference_policy and Role.RefPolicy in self.role_worker_mapping:
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.RefPolicy)
             ref_policy_cls = RayClassWithInitArgs(
@@ -763,12 +831,13 @@ class RayPPOTrainer:
             )
             self.resource_pool_to_cls[resource_pool][str(Role.RefPolicy)] = ref_policy_cls
 
-        # initialize WorkerGroup
         # NOTE: if you want to use a different resource pool for each role, which can support different parallel size,
         # you should not use `create_colocated_worker_cls`.
         # Instead, directly pass different resource pool to different worker groups.
         # See https://github.com/volcengine/verl/blob/master/examples/ray/tutorial.ipynb for more information.
+        # spawn 之后 str(Role.xxx) → 逻辑 WorkerGroup 的汇总表
         all_wg = {}
+        # RayWorkerGroup 构造参数：超时、profiler、cuda/npu 等
         wg_kwargs = {}  # Setting up kwargs for RayWorkerGroup
         if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
             wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
@@ -785,6 +854,7 @@ class RayPPOTrainer:
                 )
         wg_kwargs["device_name"] = self.device_name
 
+        # 每个池：合成 Colocated/Fused Ray 类 → 占 PG、起每 rank 一个 Actor → spawn 拆成多前缀 WorkerGroup
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             if not class_dict:
                 continue
@@ -798,52 +868,52 @@ class RayPPOTrainer:
             all_wg.update(spawn_wg)
 
         if self.use_critic:
+            # 从 spawn 结果取出 critic 视图（底层句柄与 actor 可能同一组 Ray Actor）
             self.critic_wg = all_wg[str(Role.Critic)]
             if self.use_legacy_worker_impl == "disable":
                 self.critic_wg.reset()
-                # assign critic loss
                 from functools import partial
 
                 from verl.workers.utils.losses import value_loss
 
+                # 新引擎：显式绑定 value_loss，config 用转换前的 CriticConfig（见上方 critic 注册段）
+                assert orig_critic_cfg is not None
                 value_loss_ = partial(value_loss, config=orig_critic_cfg)
                 self.critic_wg.set_loss_fn(value_loss_)
             else:
+                # Legacy：Worker 内 _build_critic 等
                 self.critic_wg.init_model()
 
         if self.use_reference_policy and not self.ref_in_actor:
             if str(Role.RefPolicy) in all_wg:
+                # 独立 Ref 类：单独 init_model
                 self.ref_policy_wg = all_wg[str(Role.RefPolicy)]
                 self.ref_policy_wg.init_model()
             else:
-                # Model engine: ActorRolloutRefWorker
+                # Model engine：ref 融在 ActorRolloutRefWorker 内，无单独 Ref 前缀，共用 actor_rollout_ref 组
                 assert str(Role.ActorRolloutRef) in all_wg, f"{all_wg.keys()=}"
                 self.ref_policy_wg = all_wg[str(Role.ActorRolloutRef)]
 
-        # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
+        # 最后 init actor+rollout：避免与 critic/ref 初始化顺序冲突；vLLM 可据此看集群显存
         self.actor_rollout_wg = all_wg[str(actor_role)]
         self.actor_rollout_wg.init_model()
 
         if self.ref_in_actor:
+            # LoRA：ref 与 actor 同一 WorkerGroup，算 ref 时关 adapter
             self.ref_policy_wg = self.actor_rollout_wg
 
-        # create reward loop manager
         from verl.experimental.reward_loop import RewardLoopManager
 
-        # initalize reward loop manager
-        # reward model (colocate or standalone): get resource_pool
-        # no reward model: resource_pool = None
+        # 有 RM：取 RM 映射的池；无 RM：None，仅 rule-based / 外部 reward
         resource_pool = self.resource_pool_manager.get_resource_pool(Role.RewardModel) if self.use_rm else None
         self.reward_loop_manager = RewardLoopManager(
             config=self.config,
             rm_resource_pool=resource_pool,
         )
 
-        # create async rollout manager and request scheduler
-        # Note: mode is always "async" since sync mode is deprecated
+        # 当前主路径固定异步 rollout（AgentLoopManager）
         self.async_rollout_mode = True
 
-        # initialize teacher loop manager
         if self.use_teacher_policy:
             from verl.experimental.teacher_loop import TeacherModelManager
 
@@ -857,23 +927,18 @@ class RayPPOTrainer:
             self.teacher_model_manager = None
             self.distillation_config = None
 
-        # Support custom AgentLoopManager via config
+        # 可选：YAML 指定自定义 AgentLoopManager 子类
         manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
         if manager_class_fqn:
             AgentLoopManager = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
         else:
             from verl.experimental.agent_loop import AgentLoopManager
 
-        # infrastructure overview: https://verl.readthedocs.io/en/latest/advance/reward_loop.html#architecture-design
-        # agent_reward_loop: streaming reward computation with actor rollout
-        # two conditions satisfied: (1) no reward model, or (2) reward model with extra resource pool
+        # True：把 RM worker 句柄塞进 Agent，生成线程里异步算分；RM 与 rollout 强同卡时常为 False 以免 OOM
         enable_agent_reward_loop = not self.use_rm or self.config.reward.reward_model.enable_resource_pool
 
-        # if enable_agent_reward_loop, we directly pass reward_loop_workers to agent loop manager
-        # to stream reward computation with actor rollout
-        # To stream teacher computation with actor rollout, we instead pass the full manager so that the
-        # teacher loop workers can sleep/wake together with rollout workers
         reward_loop_worker_handles = self.reward_loop_manager.reward_loop_workers if enable_agent_reward_loop else None
+        # 绑定 actor_rollout_wg、rollout 所占池、可选 teacher；负责多副本 rollout 与 generate 调度
         self.async_rollout_manager = AgentLoopManager.create(
             config=self.config,
             worker_group=self.actor_rollout_wg,
@@ -888,13 +953,14 @@ class RayPPOTrainer:
             replicas=self.async_rollout_manager.rollout_replicas,
         )
 
-        # sleep all replicas to load checkpoint
+        # 先 sleep vLLM 等副本，便于随后 _load_checkpoint 灌权重时无并发推理
         self.checkpoint_manager.sleep_replicas()
 
     def _save_checkpoint(self):
+        """保存 actor（及 critic）、DataLoader state、latest 指针；路径含 ``global_step_{step}``。"""
         from verl.utils.fs import local_mkdir_safe
 
-        # path: given_path + `/global_step_{global_steps}` + `/actor`
+        # default_local_dir/global_step_{n}/actor | Critic
         local_global_step_folder = os.path.join(
             self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
         )
@@ -961,10 +1027,11 @@ class RayPPOTrainer:
             f.write(str(self.global_steps))
 
     def _load_checkpoint(self):
+        """按 ``resume_mode`` 解析 ckpt 目录，恢复 actor/critic 权重与 dataloader 状态；返回 global_step（整数）。"""
         if self.config.trainer.resume_mode == "disable":
             return 0
 
-        # load from hdfs
+        # HDFS 恢复尚未实现
         if self.config.trainer.default_hdfs_dir is not None:
             raise NotImplementedError("load from hdfs is not implemented yet")
         else:
@@ -1290,11 +1357,27 @@ class RayPPOTrainer:
         The driver process only need to call the compute functions of the worker group through RPC
         to construct the PPO dataflow.
         The light-weight advantage computation is done on the driver process.
+
+        【中文 · 本进程角色】
+        跑在 **RayPPOTrainer 所在进程**（通常与 TaskRunner 同进程）。本循环里：
+        - DataLoader 取出的 batch 在 **本机 CPU** 上组 DataProto；
+        - generate_sequences / compute_log_prob / update_actor 等调用进入 **actor_rollout_wg**（RayWorkerGroup），
+          内部经 Ray 发到各 GPU Worker；
+        - advantage、KL-in-reward 等在本进程用 torch/numpy 算，不再 RPC。
+
+        【fit 主循环阶段一览（与代码顺序对齐）】
+        1. Tracking、load_ckpt、update_weights、可选 val_before_train
+        2. 双层 for：epoch × train_dataloader
+        3. 每步：组 batch → gen（repeat）→ 可选 REMAX baseline → union 主生成 → teacher → mask/balance → reward
+        4. old_log_prob（或 bypass）→ ref → values → adv 块（KL/IS/advantage）
+        5. update_critic →（过 warmup 后）update_actor、ckpt、update_weights
+        6. **跳出** ``marked_timer("step")`` 后：test_freq 验证、stop_profile、汇总 metrics、logger、步数 +1
         """
         from omegaconf import OmegaConf
 
         from verl.utils.tracking import Tracking
 
+        # WandB / SwanLab / TensorBoard 等统一入口；把完整 config 序列化进实验元数据
         logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
@@ -1304,14 +1387,13 @@ class RayPPOTrainer:
 
         self.global_steps = 0
 
-        # load checkpoint and update weights before doing anything
+        # ---------- 启动：恢复 ckpt 后先把权重推到 rollout（推理侧与训练对齐）----------
         self._load_checkpoint()
         self.checkpoint_manager.update_weights(self.global_steps)
 
         current_epoch = self.global_steps // len(self.train_dataloader)
 
-        # perform validation before training
-        # currently, we only support validation using the reward_function.
+        # ---------- 可选：训练前验证（仅 reward 管线，无独立 eval loss 时也走生成+打分）----------
         if self.config.trainer.get("val_before_train", True):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
@@ -1320,18 +1402,20 @@ class RayPPOTrainer:
             if self.config.trainer.get("val_only", False):
                 return
 
+        # 调试/消融：可跳过真实生成，直接走占位逻辑（详见 RolloutSkip）
         if self.config.actor_rollout_ref.rollout.skip.get("enable", False):
             rollout_skip = RolloutSkip(self.config, self.async_rollout_manager)
             rollout_skip.wrap_generate_sequences()
 
-        # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 
-        # we start from step 1
+        # 日志步数从 1 计起（与部分回调/保存路径约定一致）
         self.global_steps += 1
         last_val_metrics = None
+        # 用于 ESI/云平台「快到期前强制存 ckpt」：跟踪历史最大单步 wall time
         self.max_steps_duration = 0
 
+        # global_profiler：三步状态机；profile_continuous_steps=True 时在连续区间内保持 profiling 不关
         prev_step_profile = False
         curr_step_profile = (
             self.global_steps in self.config.global_profiler.steps
@@ -1340,49 +1424,59 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        # StatefulDataLoader：若从 ckpt 恢复，会从上次的 epoch/步继续迭代，不必手动 seek
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
+                # 部分异步 rollout 路径在每步开头触发「收尾回调」（如挂起的异步生成）
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
                 metrics = {}
                 timing_raw = {}
 
                 with marked_timer("start_profile", timing_raw):
+                    # 连续 profiling：仅区间首步开；非连续则完全由 curr_step_profile 决定
                     self._start_profiling(
                         not prev_step_profile and curr_step_profile
                         if self.config.global_profiler.profile_continuous_steps
                         else curr_step_profile
                     )
+                # 【本步开始】DataLoader 输出 dict → 统一成 DataProto（仍在 Driver CPU）
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
                 batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
 
-                # add uid to batch
+                # uid：同一 prompt 重复采样（rollout.n>1）时 GRPO 等按 uid 分组算优势
                 batch.non_tensor_batch["uid"] = np.array(
                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
                 )
 
                 gen_batch = self._get_gen_batch(batch)
 
-                # pass global_steps to trace
+                # 传入 Worker/AgentLoop，便于日志、调度与个别 kernel 按步切换行为
                 gen_batch.meta_info["global_steps"] = self.global_steps
+                # 每条样本复制 rollout.n 份再生成 → 得到 n 个 response 与 prompt 交错对齐
                 gen_batch_output = gen_batch.repeat(
                     repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True
                 )
 
+                # 本步跑完后会 global_steps+=1，故「最后一步」判断用当前步号（与 total_training_steps 对齐配置语义）
                 is_last_step = self.global_steps >= self.total_training_steps
+                # 「整步」墙钟：从组 batch 到更新/日志；用于 ESI 与 throughput 分母
                 with marked_timer("step", timing_raw):
-                    # generate a batch
+                    # ---------- 生成：内部仍会调到 actor_rollout_wg（Ray）上的 rollout / vLLM-SGLang ----------
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.async_rollout_manager.start_profile()
                         gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
+                        # 生成阶段让 checkpoint/replica 睡眠，避免与训练争显存（依 checkpoint_engine 策略）
                         self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
                             self.async_rollout_manager.stop_profile()
 
+                        # rollout 侧可把子阶段耗时放在 meta_info["timing"]，并入本步 marked_timer 统计
                         timing_raw.update(gen_batch_output.meta_info["timing"])
                         gen_batch_output.meta_info.pop("timing", None)
 
+                    # REMAX：再跑一次贪心生成作 baseline，奖励写入 reward_baselines 供 advantage 使用
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with marked_timer("gen_max", timing_raw, color="purple"):
                             gen_baseline_batch = deepcopy(gen_batch)
@@ -1393,16 +1487,17 @@ class RayPPOTrainer:
                             self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
                                 self.async_rollout_manager.stop_profile()
+                            # 此时 batch 上已挂贪心生成的 responses 等，与后续主采样分支共用 reward 字段
                             batch = batch.union(gen_baseline_output)
-                            # compute reward model score on batch
                             rm_scores = None
                             if self.use_rm and "rm_scores" not in batch.batch.keys():
                                 batch_reward = self._compute_reward_colocate(batch)
                                 batch = batch.union(batch_reward)
 
-                            # Compute or extract reward for REMAX baseline
+                            # 标量 baseline：每条样本一个值，供 REMAX advantage 与主采样奖励对比
                             reward_baseline_tensor = batch.batch["rm_scores"].sum(dim=-1)
 
+                            # 去掉贪心输出占用的 tensor 键，避免与后面主 gen 的 key 冲突；保留 reward_baselines
                             keys_to_pop = set(gen_baseline_output.batch.keys())
                             if rm_scores is not None:
                                 keys_to_pop.update(rm_scores.batch.keys())
@@ -1411,9 +1506,10 @@ class RayPPOTrainer:
                             batch.batch["reward_baselines"] = reward_baseline_tensor
 
                             del rm_scores, gen_baseline_batch, gen_baseline_output
-                    # repeat to align with repeated responses in rollout
+                    # 与 gen_batch_output 对齐：原始 batch（含 data_source 等）按 rollout.n 扩维后再并入生成结果
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                     batch = batch.union(gen_batch_output)
+                    # 蒸馏且 Teacher 与训练同池：在 rollout 后于本机/colocate 上算 teacher logprob 等并 union
                     if self._should_compute_teacher_colocate(batch):
                         with marked_timer("teacher", timing_raw, color="cyan"):
                             batch_teacher = self._compute_teacher_colocate(batch)
@@ -1421,38 +1517,34 @@ class RayPPOTrainer:
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
-                    # Balance the number of valid tokens across DP ranks.
-                    # NOTE: This usually changes the order of data in the `batch`,
-                    # which won't affect the advantage calculation (since it's based on uid),
-                    # but might affect the loss calculation (due to the change of mini-batching).
+                    # 按各 rank 上有效 token 数重排样本，减轻 DP 间负载不均（advantage 按 uid 仍一致；mini-batch 划分会变）
                     if self.config.trainer.balance_batch:
                         self._balance_batch(batch, metrics=metrics)
 
-                    # compute global_valid tokens
+                    # 每行有效 token 总数：用于日志与部分 perf 归一化
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
-                    # get images_seqlens
+                    # 多模态：从 non_tensor 里收集各图 patch 序列长度，供吞吐/MFU 等统计
                     images_seqlens_all = []
+                    # 多模态数据管线须在 collate 中提供该键；纯文本任务无此项时可不在此统计（若缺键需上游保证）
                     for multi_modal_input in batch.non_tensor_batch["multi_modal_inputs"]:
                         if "image_grid_thw" not in multi_modal_input.keys():
                             continue
                         images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
                     batch.meta_info["images_seqlens"] = images_seqlens_all
+                    # ---------- 奖励：规则/RM 写入 rm_scores；extract_reward 再拆成 tensor + extra ----------
                     with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
                             batch_reward = self._compute_reward_colocate(batch)
                             batch = batch.union(batch_reward)
 
-                        # extract reward_tensor and reward_extra_infos_dict for training
+                        # rule / RM 统一入口：得到 token_level_scores 用的稠密 tensor + 额外日志字段（如各子奖励）
                         reward_tensor, reward_extra_infos_dict = extract_reward(batch)
 
-                    # Operating Mode Selection:
-                    # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
-                    # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
-                    #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+                    # ---------- old_log_prob：bypass 用 rollout 侧 logp；否则 RPC actor 重算（新引擎为 compute_log_prob）----------
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-                    if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+                    if bypass_recomputing_logprobs:
+                        # 不 RPC 重算：直接把 rollout 引擎给的 logp 当作 old_log_probs（省算力，偏 on-policy 假设更强）
                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
                         apply_bypass_mode(
@@ -1466,6 +1558,7 @@ class RayPPOTrainer:
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             actor_config = self.config.actor_rollout_ref.actor
+                            # 与 policy loss 同一聚合方式，便于监控「当前策略熵」而非逐 token 原始和
                             entropy_agg = agg_loss(
                                 loss_mat=entropys,
                                 loss_mask=response_masks,
@@ -1496,37 +1589,37 @@ class RayPPOTrainer:
                     assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
 
                     if self.use_reference_policy:
-                        # compute reference log_prob
+                        # KL / 部分算法需要 ref_log_prob；ref_in_actor 时与 actor 同组 RPC，仅 metadata 区分是否禁用 LoRA
                         with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
                             ref_log_prob = self._compute_ref_log_prob(batch)
                             batch = batch.union(ref_log_prob)
 
-                    # compute values
                     if self.use_critic:
+                        # GAE 等需要每 token value；与 advantage 计算顺序：必须先 values 再 compute_advantage
                         with marked_timer("values", timing_raw, color="cyan"):
                             values = self._compute_values(batch)
                             batch = batch.union(values)
 
+                    # ---------- Driver 上：token 奖励、KL-in-reward、IS 修正、advantage（无 RPC）----------
                     with marked_timer("adv", timing_raw, color="brown"):
-                        # we combine with rule-based rm
+                        # 仅为类型标注（值已在 reward 段由 extract_reward 赋好）；便于静态检查与阅读
                         reward_extra_infos_dict: dict[str, list]
                         batch.batch["token_level_scores"] = reward_tensor
 
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
 
-                        # compute rewards. apply_kl_penalty if available
+                        # token_level_scores →（可选 KL）→ token_level_rewards，供 GAE/GRPO 使用
                         if self.config.algorithm.use_kl_in_reward:
                             batch, kl_metrics = apply_kl_penalty(
                                 batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
                             )
                             metrics.update(kl_metrics)
                         else:
+                            # 无 KL 惩罚时「奖励」即原始打分，后续 advantage 直接消费 token_level_rewards
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
-                        # Compute rollout correction: IS weights, rejection sampling, and metrics
-                        # Only runs in decoupled mode (computes once per batch using stable π_old)
-                        # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
+                        # decoupled 模式：用 rollout_log_probs 与 π_old 算 IS/拒采样等；bypass 则跳过（由 actor 侧对比 π_θ 与 rollout）
                         if (
                             rollout_corr_config is not None
                             and "rollout_log_probs" in batch.batch
@@ -1539,10 +1632,10 @@ class RayPPOTrainer:
                             # IS and off-policy metrics already have rollout_corr/ prefix
                             metrics.update(is_metrics)
 
-                        # compute advantages, executed on the driver process
+                        # GRPO：是否按组内标准差归一化 advantage，减轻尺度随 batch 波动
                         norm_adv_by_std_in_grpo = self.config.algorithm.get(
                             "norm_adv_by_std_in_grpo", True
-                        )  # GRPO adv normalization factor
+                        )
 
                         batch = compute_advantage(
                             batch,
@@ -1554,31 +1647,24 @@ class RayPPOTrainer:
                             config=self.config.algorithm,
                         )
 
-                    # update critic
+                    # Critic 每步可更新；与下面 actor 是否更新解耦（见 critic_warmup）
                     if self.use_critic:
                         with marked_timer("update_critic", timing_raw, color="pink"):
                             critic_output = self._update_critic(batch)
                         critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
                         metrics.update(critic_output_metrics)
 
-                    # implement critic warmup
+                    # critic_warmup：前若干步只训 critic，不更新策略（稳定价值估计）
                     if self.config.trainer.critic_warmup <= self.global_steps:
-                        # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
                             actor_output = self._update_actor(batch)
 
-                        # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
+                        # 云实例即将释放时提前存盘，避免整段训练丢尾 ckpt
                         esi_close_to_expiration = should_save_ckpt_esi(
                             max_steps_duration=self.max_steps_duration,
                             redundant_time=self.config.trainer.esi_redundant_time,
                         )
-                        # Check if the conditions for saving a checkpoint are met.
-                        # The conditions include a mandatory condition (1) and
-                        # one of the following optional conditions (2/3/4):
-                        # 1. The save frequency is set to a positive value.
-                        # 2. It's the last training step.
-                        # 3. The current step number is a multiple of the save frequency.
-                        # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
+                        # 保存 ckpt：save_freq>0 且（最后一步 / 整除 save_freq / ESI 即将到期）
                         if self.config.trainer.save_freq > 0 and (
                             is_last_step
                             or self.global_steps % self.config.trainer.save_freq == 0
@@ -1589,19 +1675,20 @@ class RayPPOTrainer:
                             with marked_timer("save_checkpoint", timing_raw, color="green"):
                                 self._save_checkpoint()
 
-                        # update weights from trainer to rollout
+                        # 策略更新后：权重同步到 vLLM/SGLang 等（RPC update_weights 或 checkpoint engine）
                         with marked_timer("update_weights", timing_raw, color="red"):
                             self.checkpoint_manager.update_weights(self.global_steps)
 
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
-                    # Log rollout generations if enabled
+                    # 可选：落盘本步生成与奖励，便于离线分析
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
 
-                # validate
+                # 注意：以下已不在 marked_timer("step") 内，验证耗时不计入 timing_raw["step"]
+                # ---------- 周期性验证（与 val_before_train 同 _validate 管线）----------
                 if self.config.trainer.test_freq > 0 and (
                     is_last_step or self.global_steps % self.config.trainer.test_freq == 0
                 ):
@@ -1609,14 +1696,17 @@ class RayPPOTrainer:
                         val_metrics: dict = self._validate()
                         if is_last_step:
                             last_val_metrics = val_metrics
+                    # val_metrics 含 val-core / val-aux 等前缀，与训练标量一同进 logger
                     metrics.update(val_metrics)
 
                 with marked_timer("stop_profile", timing_raw):
+                    # 预取下一步是否 profiling，决定本步结束时是否关闭（连续区间中间不关）
                     next_step_profile = (
                         self.global_steps + 1 in self.config.global_profiler.steps
                         if self.config.global_profiler.steps is not None
                         else False
                     )
+                    # 连续区间：仅当「当前步在 profile 且下一步不在」时关；单点模式则 curr 为真即关
                     self._stop_profiling(
                         curr_step_profile and not next_step_profile
                         if self.config.global_profiler.profile_continuous_steps
@@ -1625,19 +1715,19 @@ class RayPPOTrainer:
                     prev_step_profile = curr_step_profile
                     curr_step_profile = next_step_profile
 
+                # timing_raw["step"] 仅含 marked_timer("step") 块；验证在块外故不计入
                 steps_duration = timing_raw["step"]
                 self.max_steps_duration = max(self.max_steps_duration, steps_duration)
 
-                # training metrics
+                # ---------- 汇总本步指标（数据分布、耗时、吞吐、方差代理等）并写入 Tracking ----------
                 metrics.update(
                     {
                         "training/global_step": self.global_steps,
                         "training/epoch": epoch,
                     }
                 )
-                # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
-                # GDPO per-component reward metrics
+                # 多目标奖励时把各分量从 non_tensor_batch 抽到标量曲线
                 gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
                 if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
                     for key in gdpo_reward_keys:
@@ -1648,24 +1738,22 @@ class RayPPOTrainer:
                             metrics[f"gdpo/{key}/max"] = float(np.max(vals))
                             metrics[f"gdpo/{key}/min"] = float(np.min(vals))
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
-                # TODO: implement actual tflpo and theoretical tflpo
                 n_gpus = self.resource_pool_manager.get_n_gpus()
+                # tokens/s 等：结合 global_token_num 与 timing_raw["step"] 等
                 metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
-                # compute variance proxy metrics
                 gradient_norm = metrics.get("actor/grad_norm", None)
                 metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
-                # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
-
-                # this is experimental and may be changed/removed in the future in favor of a general-purpose one
+                # 课程学习：按本步 batch 更新采样器状态（须 num_workers=0，见 main_ppo 断言）
                 if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
                     self.train_dataloader.sampler.update(batch=batch)
 
-                # TODO: make a canonical logger that supports various backend
+                # 本步「逻辑步」：先打日志再递增，与 ckpt 目录 global_step_* 及上面 is_last_step 判断一致
                 logger.log(data=metrics, step=self.global_steps)
 
                 progress_bar.update(1)
                 self.global_steps += 1
 
+                # 可选：每步后 dump CUDA 内存快照，用于定位泄漏（配置 actor.profiler.tool=torch_memory）
                 if (
                     hasattr(self.config.actor_rollout_ref.actor, "profiler")
                     and self.config.actor_rollout_ref.actor.profiler.tool == "torch_memory"
@@ -1675,14 +1763,13 @@ class RayPPOTrainer:
                     )
 
                 if is_last_step:
+                    # 训练结束前阻塞收尾异步 RPC，避免进程退出时 Ray 上仍有未完成任务
                     if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return
 
-                # this is experimental and may be changed/removed in the future
-                # in favor of a general-purpose data buffer pool
                 if hasattr(self.train_dataset, "on_batch_end"):
-                    # The dataset may be changed after each training batch
+                    # 实验 API：允许 Dataset 在每步结束后改内部缓冲/索引（与标准 PyTorch Dataset 不同）
                     self.train_dataset.on_batch_end(batch=batch)

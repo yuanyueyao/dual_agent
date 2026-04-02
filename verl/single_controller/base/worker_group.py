@@ -13,6 +13,10 @@
 # limitations under the License.
 """
 the class of WorkerGroup
+
+【中文】WorkerGroup 是「逻辑上的进程组」：Ray 实现里 self._workers 是 **Ray Actor 句柄列表**。
+_bind_worker_method 扫描 user_defined_cls 上所有带 MAGIC_ATTR 的方法，把 **远程调用胶水**绑到 self 上，
+这样 Trainer 写 actor_rollout_wg.update_actor(batch) 时无需手写 ray.get([w.update_actor.remote(...) ...])。
 """
 
 import logging
@@ -29,6 +33,8 @@ class ResourcePool:
     Manages a pool of resources across multiple nodes, tracking process counts and GPU allocations.
     The class provides methods to calculate world size, local world sizes, and local ranks
     across all nodes in the pool.
+
+    【中文】这是 **纯 Python 描述**（每节点几个进程）；真正向 Ray 要资源的是 RayResourcePool（见 ray/base.py）。
     """
 
     def __init__(self, process_on_nodes=None, max_colocate_count: int = 10, n_gpus_per_node=8) -> None:
@@ -191,6 +197,9 @@ class WorkerGroup:
 
         Returns:
             List[str]: List of method names that were successfully bound
+
+        【中文】对每个 @register 过的方法：查 dispatch/collect/execute 配置 → func_generator 生成一个 Functor，
+        setattr(self, method_name, functor)。之后 self.update_actor 就是「切 batch + 多 Actor RPC + 聚合」。
         """
         method_names = []
         for method_name in dir(user_defined_cls):

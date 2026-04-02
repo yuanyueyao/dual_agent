@@ -12,7 +12,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-The main entry point to run the PPO algorithm
+================================================================================
+【教学导读】fsdp_workers.py — Legacy FSDP/FSDP2 路线的 Ray Worker 实现
+================================================================================
+
+本文件定位
+----------
+· 本文件 **不是** 训练入口；入口在 ``verl.trainer.main_ppo``。
+· 当 ``config.actor_rollout_ref.actor.strategy`` 为 ``fsdp`` / ``fsdp2`` 且
+  ``use_legacy_worker_impl`` 未设为 ``"disable"`` 时，``TaskRunner`` 从这里选取
+  ``AsyncActorRolloutRefWorker`` 和 ``CriticWorker``，再通过 ``ray.remote`` 包装成 Ray Actor 类。
+· 新引擎路线（``use_legacy_worker_impl="disable"``）改用 ``engine_workers.py``，
+  本文件标记为 ``@deprecated``，计划在 v0.8.0 移除。
+
+文件内有哪些类
+--------------
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ ActorRolloutRefWorker（@deprecated）                                         │
+│   · 同时承担 actor（训练）/ rollout（推理）/ ref policy（参考策略）三个角色   │
+│   · role 参数在构造时传入："actor" / "rollout" / "ref" /                     │
+│     "actor_rollout" / "actor_rollout_ref"                                    │
+│   · 核心方法（对外 RPC）：                                                   │
+│       init_model          → 初始化 FSDP 模型、优化器、rollout 引擎           │
+│       generate_sequences  → vLLM/SGLang 推理（rollout）                      │
+│       compute_log_prob    → 计算 token log-prob（actor 视角）                │
+│       compute_ref_log_prob→ 计算参考策略 log-prob                            │
+│       update_actor        → PPO actor 梯度更新                               │
+│       save/load_checkpoint→ 断点续训                                         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ CriticWorker（@deprecated）                                                  │
+│   · 仅承担 critic（价值函数）角色                                            │
+│   · 核心方法：init_model / compute_values / update_critic / save/load_ckpt  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ AsyncActorRolloutRefWorker（继承 ActorRolloutRefWorker）                     │
+│   · 额外提供 async update_weights（异步权重同步给 rollout 引擎）             │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+关键设计模式
+------------
+1. **@register 装饰器**：把方法暴露给 RayWorkerGroup 的 dispatch/collect 系统，
+   dispatch_mode 决定 Driver 如何把 DataProto 切分发给各 Worker，
+   并把返回值合并回 Driver。详见 single_controller/base/decorator.py。
+
+2. **FSDP device_mesh**：
+   · 1D mesh [world_size]             → ZeRO-3（FULL_SHARD），纯 FSDP，参数在所有 rank 间分片
+   · 2D mesh [dp_size, fsdp_size]     → HSDP（HYBRID_SHARD），同节点内 ZeRO-3 + 跨节点 DDP
+
+3. **HybridEngine 模式切换**（actor_rollout 角色）：
+   · trainer_mode：FSDP 权重聚合后转移给 vLLM/SGLang，推理完毕后切回训练 FSDP 分片
+   · rollout_mode：收集 FSDP 全量参数 → update_weights 到推理引擎 → 推理
+
+4. **param_offload / optimizer_offload**：
+   · param_offload：模型参数平时在 CPU，推理/训练前搬回 GPU，节省显存但有 PCIe 延迟
+   · optimizer_offload：optimizer 状态（Adam m1/m2）平时在 CPU，更新时搬 GPU
+
+5. **Ulysses Sequence Parallel**（ulysses_sequence_parallel_size > 1）：
+   · 将 sequence 维度均匀切给多张 GPU，减少 attention 的显存峰值
+   · device_mesh 变为 2D [dp, sp]；dispatch 时只有 sp_rank==0 的 Worker 接收/返回数据
 """
 
 import datetime
@@ -102,9 +158,33 @@ device_name = get_device_name()
 
 
 def create_device_mesh(world_size, fsdp_size):
+    """
+    【辅助函数】根据 fsdp_size 参数决定用 1D 还是 2D device_mesh。
+
+    教学要点 — 两种拓扑的区别：
+      fsdp_size < 0 或 >= world_size（默认 -1）:
+          mesh_shape = (world_size,)  → 1D，dim_name = ["fsdp"]
+          所有 GPU 参与同一个 FSDP 分片组 → ZeRO-3（FULL_SHARD）
+          适合：单机多卡，或跨机 NVLink 很快时
+
+      0 < fsdp_size < world_size（如 fsdp_size=8, world_size=32）:
+          mesh_shape = (4, 8)  → 2D，dim_names = ["ddp", "fsdp"]
+          含义：4 个 DDP 副本，每个副本内 8 GPU 做 ZeRO-3
+          这叫 HSDP（Hybrid Sharding）：节点内 ZeRO-3，节点间 all-reduce
+          适合：机器数较多时，跨节点带宽有限，减少跨机通信量
+
+    Args:
+        world_size: 全局 GPU 数量（torch.distributed.get_world_size()）
+        fsdp_size:  每个 FSDP 分片组的大小；-1 表示全局一组
+
+    Returns:
+        DeviceMesh: 可直接传给 FSDP 的 mesh 对象
+    """
     if fsdp_size < 0 or fsdp_size >= world_size:
+        # 1D：所有 GPU 同组，完全 ZeRO-3 切分
         device_mesh = init_device_mesh(device_name, mesh_shape=(world_size,), mesh_dim_names=["fsdp"])
     else:
+        # 2D：[ddp组数, 每组大小]，即 HSDP
         device_mesh = init_device_mesh(
             device_name, mesh_shape=(world_size // fsdp_size, fsdp_size), mesh_dim_names=["ddp", "fsdp"]
         )
@@ -112,14 +192,36 @@ def create_device_mesh(world_size, fsdp_size):
 
 
 def get_sharding_strategy(device_mesh, zero3_enable=True):
+    """
+    【辅助函数】把 device_mesh 维度数 + zero3_enable 映射到 FSDP ShardingStrategy 枚举。
+
+    策略矩阵：
+      ┌────────────────┬──────────────────────┬────────────────────────┐
+      │                │ zero3_enable=True    │ zero3_enable=False     │
+      ├────────────────┼──────────────────────┼────────────────────────┤
+      │ 1D mesh        │ FULL_SHARD (ZeRO-3)  │ SHARD_GRAD_OP (ZeRO-2) │
+      │ 2D mesh (HSDP) │ HYBRID_SHARD         │ _HYBRID_SHARD_ZERO2    │
+      └────────────────┴──────────────────────┴────────────────────────┘
+
+    · FULL_SHARD    = ZeRO-3：forward/backward 前 all-gather 参数，之后 reshard；最省显存
+    · SHARD_GRAD_OP = ZeRO-2：只切分梯度和优化器状态，参数不切；forward 更快但显存多
+    · HYBRID_SHARD  = 节点内 ZeRO-3，节点间只做梯度 all-reduce（ReduceScatter + AllGather）
+
+    Args:
+        device_mesh:  由 create_device_mesh 创建的 mesh
+        zero3_enable: 是否启用 ZeRO-3 参数分片（config.fsdp_config.reshard_after_forward）
+
+    Returns:
+        ShardingStrategy 枚举值，直接传给 FSDP(sharding_strategy=...)
+    """
     from torch.distributed.fsdp import ShardingStrategy
 
     if zero3_enable:
-        fsdp_strategy = ShardingStrategy.FULL_SHARD
-        hsdp_strategy = ShardingStrategy.HYBRID_SHARD
+        fsdp_strategy = ShardingStrategy.FULL_SHARD      # 1D ZeRO-3
+        hsdp_strategy = ShardingStrategy.HYBRID_SHARD    # 2D HSDP
     else:
-        fsdp_strategy = ShardingStrategy.SHARD_GRAD_OP
-        hsdp_strategy = ShardingStrategy._HYBRID_SHARD_ZERO2
+        fsdp_strategy = ShardingStrategy.SHARD_GRAD_OP   # 1D ZeRO-2
+        hsdp_strategy = ShardingStrategy._HYBRID_SHARD_ZERO2  # 2D HSDP ZeRO-2
 
     if device_mesh.ndim == 1:
         sharding_strategy = fsdp_strategy
@@ -146,65 +248,111 @@ def get_vl_model_vision_tower(vl_model_instance):
 @deprecated("legacy worker implementation is deprecated and will be removed in v0.8.0")
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """
-    This worker can be instantiated as a standalone actor or a standalone rollout or a standalone reference policy
-    or a hybrid engine based on the config.rollout
+    【核心 Worker 类】同时承担 actor / rollout / ref policy 三个角色，或其任意子集。
+
+    教学要点 — 角色 (role) 与职责映射：
+      "actor"            → 只做梯度训练（update_actor）
+      "rollout"          → 只做 vLLM/SGLang 推理（generate_sequences）
+      "ref"              → 只做参考策略 log-prob 计算（compute_ref_log_prob）
+      "actor_rollout"    → actor + rollout，HybridEngine 模式：同一套参数，训练与推理交替
+      "actor_rollout_ref"→ actor + rollout + ref，最常用；ref 直接在同一进程内
+                           通过 CPU offload 省显存
+
+    继承关系：
+      Worker              → 提供 self.rank / self.world_size / _register_dispatch_collect_info
+      DistProfilerExtension → 提供 self.profiler（nsys / torch profiler 支持）
+
+    主要属性（init_model 后才有值）：
+      actor_module_fsdp  → FSDP 包裹后的 actor/rollout 模型
+      actor              → DataParallelPPOActor（封装 forward/backward 逻辑）
+      rollout            → vLLM / SGLang 推理引擎实例
+      ref_module_fsdp    → FSDP 包裹后的 ref 模型（role 含 "ref" 且非 LoRA 时）
+      ref_policy         → DataParallelPPOActor（仅做 compute_log_prob，无 optimizer）
+      checkpoint_manager → FSDPCheckpointManager（保存/恢复）
     """
 
     def __init__(self, config: DictConfig, role: str, **kwargs):
+        """
+        【构造函数】在 Ray Worker 进程中运行；执行分布式初始化与参数预处理。
+
+        注意：此时 **不加载模型**，模型初始化在 init_model() 中；
+        这里只做 torch.distributed、device_mesh、角色标志、batch size 归一化。
+
+        Args:
+            config: actor_rollout_ref 对应的 OmegaConf DictConfig
+            role:   字符串角色，"actor" / "rollout" / "ref" / "actor_rollout" / "actor_rollout_ref"
+        """
         Worker.__init__(self)
 
         self.config = config
         import torch.distributed
 
+        # ── 步骤1：初始化 torch.distributed ──────────────────────────────────────
+        # RANK / WORLD_SIZE 由 RayWorkerGroup._create_worker() 通过环境变量注入
+        # MASTER_ADDR / MASTER_PORT 也是同样方式注入，保证多机 rendezvous
         if not torch.distributed.is_initialized():
             rank = int(os.environ.get("RANK", 0))
             world_size = int(os.environ.get("WORLD_SIZE", 1))
             torch.distributed.init_process_group(
+                # 混合后端：CPU 通信用 gloo（init barrier），GPU 通信用 nccl（梯度同步）
                 backend=f"cpu:gloo,{get_device_name()}:{get_nccl_backend()}",
                 rank=rank,
                 world_size=world_size,
+                # nccl_timeout 防止某 rank 挂死导致全组无限等待
                 timeout=datetime.timedelta(seconds=self.config.get("nccl_timeout", 600)),
+                # 若有 DIST_INIT_METHOD 环境变量（如 tcp://host:port），用它做 rendezvous
                 init_method=os.environ.get("DIST_INIT_METHOD", None),
             )
 
-        # Apply NPU patches for FSDP backend
+        # 华为 NPU 环境特殊 patch（GPU 环境此函数是空操作）
         from verl.workers.engine.fsdp.utils import apply_npu_fsdp_patches
-
         apply_npu_fsdp_patches()
 
-        # build device mesh for FSDP
+        # ── 步骤2：构建 FSDP device_mesh ─────────────────────────────────────────
         world_size = torch.distributed.get_world_size()
-        # TODO(sgm): support FSDP hybrid shard for larger model
+        # fsdp_size=-1 → 1D全局分片；fsdp_size=N → 2D HSDP（节点内 ZeRO-3）
         self.device_mesh = create_device_mesh(world_size=world_size, fsdp_size=self.config.actor.fsdp_config.fsdp_size)
 
-        # build device mesh for Ulysses Sequence Parallel
+        # ── 步骤3：构建 Ulysses Sequence Parallel mesh（可选）───────────────────
+        # Ulysses SP：将 sequence 长度切给多卡，减少 attention 显存峰值
         self.ulysses_device_mesh = None
         self.ulysses_sequence_parallel_size = self.config.actor.get("ulysses_sequence_parallel_size", 1)
         dp = world_size // self.ulysses_sequence_parallel_size
         if self.ulysses_sequence_parallel_size > 1:
+            # 2D mesh [dp, sp]：sp 维度的 rank 协作处理同一条 sequence 的不同段
             self.ulysses_device_mesh = init_device_mesh(
                 device_name, mesh_shape=(dp, self.ulysses_sequence_parallel_size), mesh_dim_names=["dp", "sp"]
             )
 
-        # create training dispatch
+        # ── 步骤4：向 WorkerGroup dispatch 系统注册 actor 的 DP rank ─────────────
+        # dispatch 时 Driver 按 dp_rank 划分 batch；只有 is_collect=True 的 rank 向 Driver 返数据
+        # Ulysses 模式：同一 dp_rank 组内 sp_rank != 0 的卡不需要回传结果给 Driver
         if self.ulysses_device_mesh is not None:
             is_collect = self.ulysses_device_mesh["sp"].get_local_rank() == 0
             self._register_dispatch_collect_info(
                 "actor", dp_rank=self.ulysses_device_mesh["dp"].get_local_rank(), is_collect=is_collect
             )
         else:
+            # 无 Ulysses SP：每张卡各自是独立 DP rank，均回传结果
             self._register_dispatch_collect_info("actor", dp_rank=self.rank, is_collect=True)
 
+        # Ulysses SP 的 context manager：进入时重排 QKV，退出时还原
         self.ulysses_sharding_manager = FSDPUlyssesShardingManager(self.ulysses_device_mesh)
+
+        # ── 步骤5：LoRA 标志 ──────────────────────────────────────────────────────
         self._lora_rank = self.config.model.get("lora_rank", 0)
+        # 有 lora_adapter_path（加载预训练 adapter）或 lora_rank > 0（从零训 LoRA）时为 True
         self._is_lora = self.config.model.get("lora_adapter_path") is not None or self._lora_rank > 0
 
+        # ── 步骤6：角色标志 ───────────────────────────────────────────────────────
         self.role = role
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
 
+        # 派生三个布尔标志，在 init_model / update_actor 等地方频繁 if 判断
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
         self._is_ref = self.role in ["ref", "actor_rollout_ref"]
+        # use_orig_params=True 时 FSDP 保留原始参数引用，LoRA / 冻结层时需要
         self.use_orig_params = self.config.actor.fsdp_config.get("use_orig_params", False)
 
         # TODO(haibin.lin):
@@ -239,28 +387,38 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self, DistProfiler(rank=self.rank, config=profiler_config, tool_config=tool_config)
         )
 
+        # ── 步骤7：CPU offload 标志 ───────────────────────────────────────────────
+        # param_offload：模型参数平时在 CPU，推理/训练前手动搬回 GPU（节省约 model_size 显存）
+        # optimizer_offload：Adam m1/m2 等状态平时在 CPU（节省约 2x model_size 显存）
+        # 代价：每次 train step 多一次 CPU↔GPU 传输（PCIe，~10-40 GB/s）
         self._is_offload_param = False
         self._is_offload_optimizer = False
         if self._is_actor:
             self._is_offload_param = self.config.actor.fsdp_config.get("param_offload", False)
             self._is_offload_optimizer = self.config.actor.fsdp_config.get("optimizer_offload", False)
         elif self._is_ref:
-            # TODO: it seems that manual offload is slowly than FSDP offload
+            # ref 只做推理，不需要 optimizer offload；param offload 仍有意义
             self._is_offload_param = self.config.ref.fsdp_config.get("param_offload", False)
 
-        # normalize config
+        # ── 步骤8：batch size 归一化 ──────────────────────────────────────────────
+        # YAML 里写的是「全局 mini batch size」；每个 GPU 实际看到的是 global / (DP数 * SP数)
+        # 归一化在 __init__ 里完成，后续代码直接用 per_gpu 尺寸
         if self._is_actor:
+            # ppo_mini_batch_size 语义：Actor 每轮 PPO epoch 处理的 token 数（全局）
+            # × rollout.n：每 prompt 采样 n 条，所以实际 seq 数也 ×n
             self.config.actor.ppo_mini_batch_size *= self.config.rollout.n
+            # ÷ DP_size：每个 DP rank 各处理其中 1/DP_size；Ulysses SP 不增加 DP 数，故 ÷ DP = total / SP
             self.config.actor.ppo_mini_batch_size //= self.device_mesh.size() // self.ulysses_sequence_parallel_size
             assert self.config.actor.ppo_mini_batch_size > 0, (
                 f"ppo_mini_batch_size {self.config.actor.ppo_mini_batch_size} should be larger than 0 after "
                 f"normalization"
             )
-            # micro bsz
+            # micro_batch_size：梯度累积的每次前向 batch；同样做 per-GPU 归一化
             if self.config.actor.ppo_micro_batch_size is not None:
                 self.config.actor.ppo_micro_batch_size //= (
                     self.device_mesh.size() // self.ulysses_sequence_parallel_size
                 )
+                # 归一化结果写入 _per_gpu 字段，下游代码统一读这个字段
                 self.config.actor.ppo_micro_batch_size_per_gpu = self.config.actor.ppo_micro_batch_size
 
             if self.config.actor.ppo_micro_batch_size_per_gpu is not None:
@@ -273,19 +431,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"ppo_micro_batch_size_per_gpu {self.config.actor.ppo_micro_batch_size_per_gpu}"
                 )
 
-        # normalize rollout config
+        # rollout log_prob_micro_batch_size：compute_log_prob 时的 micro batch（前向，无梯度）
         if self._is_rollout and self.config.rollout.log_prob_micro_batch_size is not None:
             self.config.rollout.log_prob_micro_batch_size //= (
                 self.device_mesh.size() // self.ulysses_sequence_parallel_size
             )
             self.config.rollout.log_prob_micro_batch_size_per_gpu = self.config.rollout.log_prob_micro_batch_size
-        # normalize ref config
+        # ref 同理
         if self._is_ref and self.config.ref.log_prob_micro_batch_size is not None:
             self.config.ref.log_prob_micro_batch_size //= self.device_mesh.size() // self.ulysses_sequence_parallel_size
             self.config.ref.log_prob_micro_batch_size_per_gpu = self.config.ref.log_prob_micro_batch_size
 
     def _init_qat_config(self):
-        """Initialize QAT configuration from actor.qat."""
+        """
+        【内部辅助】初始化量化感知训练（QAT）配置。
+
+        QAT（Quantization-Aware Training）：在训练过程中模拟量化误差，使模型部署到
+        INT8/INT4 推理时精度损失更小。verl 支持 W4A4（权重/激活均 4bit）等模式。
+
+        不启用 QAT 时此函数只做 self._qat_enabled = False，无副作用。
+        """
         try:
             self.qat_config = self.config.actor.qat
             self._qat_enabled = self.qat_config.enable
@@ -294,12 +459,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"QAT enabled: mode={self.qat_config.mode}, config_path={self.qat_config.quantization_config_path}"
                 )
         except (AttributeError, KeyError, ConfigAttributeError):
-            # QAT config not provided, disable QAT
+            # QAT 配置不存在时静默禁用
             self._qat_enabled = False
             self.qat_config = None
 
     def _restore_w4a4_input_scales(self, model, model_path):
-        """Restore input_global_scale and input_amax from checkpoint for W4A4 mode."""
+        """
+        【内部辅助】W4A4 QAT 模式下，从 checkpoint 恢复每层的 input_global_scale / input_amax。
+
+        W4A4 需要逐层校准激活的量化范围（amax），这些值保存在 safetensors 文件里；
+        普通训练流程会在 forward 中自动更新，但从 checkpoint 恢复时需要手动赋值。
+        """
         import glob
 
         from safetensors import safe_open
@@ -347,6 +517,56 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         use_tiled_mlp=False,
         tiled_mlp_shards=4,
     ):
+        """
+        【核心私有方法】完整的「HF 加载 → FSDP 包裹 → 优化器」流水线。
+
+        被 init_model() 调用两次：
+          1. role="actor"  → 构建 actor（可训练，有 optimizer）
+          2. role="ref"    → 构建 ref policy（只推理，无 optimizer，CPU offload）
+
+        流水线步骤（sequential，各步有 log_gpu_memory_usage 打点）：
+        ┌─────────────────────────────────────────────────────────────────────┐
+        │ 1. from_pretrained  → 在 meta tensor / CPU 上构造 HF 模型结构       │
+        │ 2. apply_monkey_patch → 注入 remove_padding、Ulysses SP 等 forward  │
+        │ 3. LoRA 处理         → get_peft_model 或 PeftModel.from_pretrained  │
+        │ 4. freeze_vision_tower → VL 模型冻结视觉编码器                      │
+        │ 5. QAT apply         → W4A4 等量化感知训练准备                      │
+        │ 6. FSDP / FSDP2 wrap → 真正把参数分片到各 GPU                       │
+        │ 7. activation offload→ 重计算 / offload activation 省显存           │
+        │ 8. build optimizer   → AdamW / AdaFactor 等（role=="actor" 时）     │
+        │ 9. build lr_scheduler→ constant / cosine warmup                    │
+        └─────────────────────────────────────────────────────────────────────┘
+
+        关于 torch_dtype 的选择：
+          · actor 默认 fp32 加载（后续 FSDP mixed_precision 自动 cast 到 bf16 计算）
+            原因：FSDP 优化器状态需要 fp32 主参数，否则 bf16 精度不够
+          · ref   默认 bf16 加载（只推理，不需要 fp32 主参数）
+
+        关于 sync_module_states=True（FSDP v1）：
+          · 保证 FSDP 包裹后 rank 0 的参数广播给所有其他 rank
+          · 结合 init_context（use_meta_tensor=True）：先在 meta 上构造空壳，FSDP 包裹后再广播真实参数
+          · 优点：节省每个 rank 各自加载模型的 CPU 内存峰值
+
+        Args:
+            model_path:        HF 模型本地路径
+            fsdp_config:       FSDPEngineConfig 数据类（来自 YAML actor.fsdp_config）
+            optim_config:      优化器配置；None 表示不建 optimizer（ref 模式）
+            override_model_config: 覆盖 HF config 的字段（如 attn_implementation）
+            use_remove_padding: 是否移除 padding token（加速变长 sequence 计算）
+            use_fused_kernels:  是否用 fused CUDA kernel（如 flash attn、triton）
+            enable_gradient_checkpointing: 梯度检查点（省显存换时间，重算 activation）
+            trust_remote_code:  允许执行模型自定义代码
+            use_liger:          是否用 Liger kernel（Triton 实现，比标准更快）
+            role:               "actor" 或 "ref"，控制 dtype / cpu_offload / optimizer
+            enable_activation_offload: 是否 offload activation 到 CPU
+            use_prefix_grouper: 前缀分组（减少 prefill 重复计算）
+            use_tiled_mlp:      TiledMLP（分块 MLP，降低显存峰值，需 FSDP2）
+            tiled_mlp_shards:   TiledMLP 切块数
+
+        Returns:
+            (actor_module_fsdp, actor_optimizer, actor_lr_scheduler, actor_model_config)
+            其中 ref 模式下 optimizer=None, lr_scheduler=None
+        """
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
         from transformers import (
             AutoConfig,
@@ -370,15 +590,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         assert role in ["actor", "ref"]
 
-        # TiledMLP requires FSDP2 for correct gradient computation
+        # TiledMLP 依赖 FSDP2 的 fully_shard API（需 torch >= 2.4）
         if use_tiled_mlp and self.config.actor.strategy == "fsdp":
             raise ValueError("TiledMLP requires FSDP2. Set `actor_rollout_ref.actor.strategy=fsdp2`.")
 
         log_gpu_memory_usage(f"Before init {role} from HF AutoModel", logger=logger)
         local_path = model_path
 
-        # note that we have to create model in fp32. Otherwise, the optimizer is in bf16, which is incorrect
-        # TODO(zhangchi.usc1992): 1. support create from random initialized model. 2. Support init with FSDP directly
+        # ── 子步骤 1：tokenizer / processor ─────────────────────────────────────
+        # actor 与 ref 共用同一 tokenizer（通常 from_pretrained 同路径）
+        # 注意：此时模型参数还没有加载
         self.tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         self.processor = hf_processor(local_path, trust_remote_code=trust_remote_code)
 
@@ -388,20 +609,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 self.tokenizer.chat_template = self.config.model.custom_chat_template
 
+        # ── 子步骤 2：确定加载 dtype ─────────────────────────────────────────────
+        # actor  → fp32（FSDP mixed_precision 在 forward 时 cast 到 bf16，optimizer 保持 fp32）
+        # ref    → bf16（只推理，不需要 fp32 主参数节省显存）
+        # 用户可通过 fsdp_config.model_dtype 覆盖
         torch_dtype = fsdp_config.get("model_dtype", None)
         if torch_dtype is None:
             torch_dtype = torch.float32 if self._is_actor else torch.bfloat16
         else:
             torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        # override model kwargs
+        # ── 子步骤 3：加载 HF AutoConfig（不加载权重，只读结构）────────────────
         attn_implementation = override_model_config.get("attn_implementation", "flash_attention_2")
         actor_model_config = AutoConfig.from_pretrained(
             local_path, trust_remote_code=trust_remote_code, attn_implementation=attn_implementation
         )
-        # TODO: VL models use VisionAttention, which directly uses flash_attention in transformers>=4.53
-        # which will be patched by _ulysses_flash_attention_forward, but errorly misses position_ids
-        # Maybe support Ulysses in VisionAttention in the future and remove this patch
+        # Ulysses SP + VL 模型：VisionAttention 目前不支持 Ulysses，退回到 eager attention
         if self.ulysses_sequence_parallel_size > 1 and hasattr(actor_model_config, "vision_config"):
             actor_model_config.vision_config._attn_implementation = "eager"
 
@@ -442,8 +665,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             use_meta_tensor=not actor_model_config.tie_word_embeddings, mesh=self.device_mesh
         )
 
+        # ── 子步骤 4：在 meta/CPU 上构造 HF 模型（不分配 GPU 显存）───────────────
+        # init_context()：
+        #   tie_word_embeddings=False → use_meta_tensor=True → 参数在 meta 设备上（纯形状，无数据）
+        #   tie_word_embeddings=True  → 用普通 CPU 初始化（避免 meta tensor + tie 的 hang 问题）
+        # FSDP sync_module_states=True 会在 wrap 后把 rank 0 的真实参数广播给所有 rank
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            # 根据 auto_map 或 config 类型自动选择正确的 HF Auto 类
+            # 优先级：remote_code auto_map > VL model > CausalLM > generic AutoModel
             has_remote_code = hasattr(actor_model_config, "auto_map") and any(
                 actor_model_config.architectures[0] in val for val in actor_model_config.auto_map.values()
             )
@@ -470,6 +700,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 else:
                     actor_module_class = AutoModel
 
+            # 真正加载权重到 CPU（若 use_meta_tensor=True 则仅 meta，FSDP 包裹后才实体化）
             actor_module = actor_module_class.from_pretrained(
                 pretrained_model_name_or_path=local_path,
                 torch_dtype=torch_dtype,
@@ -478,7 +709,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 attn_implementation=attn_implementation,
             )
 
-            # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
+            # Liger kernel：用 Triton 实现的 SwiGLU / RMSNorm 等，比 torch 实现快约 20%
+            # 注意禁用 fused_linear_cross_entropy，verl 自己有 forward patch 会冲突
             if use_liger:
                 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
 
@@ -488,11 +720,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     swiglu=True,
                 )
 
+            # apply_monkey_patch：替换 attention / mlp forward，注入：
+            #   · remove_padding：去掉 pad token 的计算，减少无效计算量
+            #   · ulysses_sp_size：序列并行的 attention 分片逻辑
+            #   · use_fused_kernels：flash attn / fused softmax 等
             fused_kernel_options = self.config.model.get("fused_kernel_options", None)
             fused_kernels_backend = (
                 fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
             )
-
             apply_monkey_patch(
                 model=actor_module,
                 use_remove_padding=use_remove_padding,
@@ -504,9 +739,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 tiled_mlp_shards=tiled_mlp_shards,
             )
 
-            # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
+            # 部分 HF 模型的某些参数（如 embedding）可能不在 torch_dtype，统一转换
             actor_module.to(torch_dtype)
 
+            # 梯度检查点：只保存 layer 边界 activation，backward 时重算其余层，省约 sqrt(L) 倍显存
             if enable_gradient_checkpointing:
                 actor_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
@@ -567,7 +803,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         log_gpu_memory_usage(f"After init {role} from HF AutoModel", logger=logger)
 
-        # We wrap FSDP for rollout as well
+        # ── 子步骤 6：FSDP Mixed Precision 配置 ──────────────────────────────────
+        # MixedPrecision 控制 FSDP 在 forward/backward 中如何 cast：
+        #   param_dtype : forward 时把分片参数 cast 成这个类型（通常 bf16，加速计算）
+        #   reduce_dtype: all-reduce / reduce-scatter 时的精度（通常 fp32，保证梯度精度）
+        #   buffer_dtype: batch norm 等 buffer 的精度
+        # 注意：主参数（optimizer state）仍保持 model_dtype（fp32），只有 forward 时临时 cast
         mixed_precision_config = fsdp_config.get("mixed_precision", None)
         if mixed_precision_config is not None:
             param_dtype = PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16"))
@@ -579,53 +820,56 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             buffer_dtype = torch.float32
 
         mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
-
-        # Store param_dtype for QAT quantizer
+        # QAT quantizer 需要知道 param_dtype 来量化权重
         self._param_dtype = param_dtype
 
+        # ── 子步骤 7：auto_wrap_policy — 决定哪些子模块作为独立 FSDP unit ─────
+        # 通常按 Transformer block（一层 attention + ffn）为单位 wrap
+        # is_lora=True 时特殊处理：LoRA delta 参数和 base 参数需要在同一 FSDP unit 里，
+        # 否则 all-gather 时会 key mismatch
         auto_wrap_policy = get_fsdp_wrap_policy(
             module=actor_module,
             config=fsdp_config.get("wrap_policy", None),
             is_lora=self._is_lora,
         )
-
-        # if self._is_rollout and self.config.rollout.name == "hf":
-        #     # TODO(zhangchi.usc1992, shengguangming) fix me.
-        #     Current, auto_wrap_policy causes HFRollout to hang in Gemma
-        #     auto_wrap_policy = None
-
         if self.rank == 0:
             print(f"wrap_policy: {auto_wrap_policy}")
 
         fsdp_mesh = self.device_mesh
+        # reshard_after_forward=True → ZeRO-3（FULL_SHARD）：forward 后立刻 reshard，最省显存
+        # reshard_after_forward=False → ZeRO-2（SHARD_GRAD_OP）：forward 期间保留全参数
         fsdp_enable_zero3 = fsdp_config.reshard_after_forward
         sharding_strategy = get_sharding_strategy(fsdp_mesh, fsdp_enable_zero3)
 
-        # TODO: add transformer policy
-        # We force reference policy to use CPUOffload to save memory.
-        # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
+        # ── 子步骤 8：FSDP 包裹 ───────────────────────────────────────────────
+        # ref policy 强制 CPUOffload（offload_params=True）：推理完毕参数自动卸到 CPU
+        # actor 关闭 CPUOffload：梯度累积时 CPUOffload 会造成结果错误（all-gather 时序问题）
         cpu_offload = None if role == "actor" else CPUOffload(offload_params=True)
         fsdp_strategy = self.config.actor.strategy
         if fsdp_strategy == "fsdp":
+            # FSDP v1（torch < 2.4 兼容）
             actor_module_fsdp = FSDP(
                 actor_module,
                 cpu_offload=cpu_offload,
-                param_init_fn=init_fn,
+                param_init_fn=init_fn,          # meta tensor → 真实 GPU tensor 的实体化函数
                 auto_wrap_policy=auto_wrap_policy,
                 device_id=get_device_id(),
-                sharding_strategy=sharding_strategy,  # zero3
+                sharding_strategy=sharding_strategy,
                 mixed_precision=mixed_precision,
-                sync_module_states=True,
+                sync_module_states=True,         # rank 0 广播参数给其他 rank
                 device_mesh=self.device_mesh,
                 use_orig_params=self.use_orig_params,
                 forward_prefetch=fsdp_config.get("forward_prefetch", False),
             )
         elif fsdp_strategy == "fsdp2":
+            # FSDP v2（torch >= 2.4，fully_shard API，更灵活）
             assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
             mp_policy = MixedPrecisionPolicy(
                 param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=True
             )
+            # FSDP2 的 offload_policy 内置到 wrap 里（不像 v1 那样 CPUOffload 包在外面）
             if role == "actor" and fsdp_config.offload_policy:
+                # FSDP2 内置 offload 时，不再需要手动 offload_fsdp_model/optimizer
                 cpu_offload = CPUOffloadPolicy(pin_memory=True)
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
@@ -637,8 +881,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "mp_policy": mp_policy,
                 "offload_policy": cpu_offload,
                 "reshard_after_forward": fsdp_config.reshard_after_forward,
+                # shard_placement_fn：控制每层参数的 DTensor placement（Shard vs Replicate）
                 "shard_placement_fn": get_shard_placement_fn(fsdp_size=self.device_mesh.shape[-1]),
             }
+            # FSDP2：先收集 full_state_dict，apply_fsdp2 递归 wrap，再 load 分片
             full_state = actor_module.state_dict()
             apply_fsdp2(actor_module, fsdp_kwargs, fsdp_config)
             fsdp2_load_full_state_dict(actor_module, full_state, fsdp_mesh, cpu_offload)
@@ -646,12 +892,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             raise NotImplementedError(f"not implement {fsdp_strategy}")
 
+        # 激活 offload：把 activation 也卸到 CPU，进一步省显存（比梯度检查点更激进）
         if enable_activation_offload:
             enable_activation_offloading(actor_module_fsdp, fsdp_strategy, enable_gradient_checkpointing)
 
         log_gpu_memory_usage(f"After {role} FSDP init", logger=logger)
 
-        # TODO: add more optimizer args into config
+        # ── 子步骤 9：构建 optimizer + lr_scheduler（仅 actor role）────────────
         if role == "actor" and optim_config is not None:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
@@ -692,28 +939,49 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return actor_module_fsdp, actor_optimizer, actor_lr_scheduler, actor_model_config
 
     def _build_rollout(self, trust_remote_code=False):
+        """
+        【私有方法】构建 vLLM / SGLang 推理引擎（rollout engine），并注册 rollout dispatch 信息。
+
+        只在 _is_rollout=True 时由 init_model() 调用。
+
+        关键设计 — 推理 device_mesh 与训练 device_mesh 是独立的：
+          训练 mesh：  [world_size]   或 [dp, fsdp]，控制 FSDP 分片
+          推理 mesh：  [dp, infer_tp, infer_pp]，控制 vLLM 的 TP/PP 分组
+
+          例：world_size=32, TP=4, PP=2
+            infer_world_size = 4 * 1 * 2 = 8（每个推理实例占 8 GPU）
+            dp = 32 / 8 = 4（4 个并行推理实例）
+            rollout_device_mesh.shape = (4, 4, 2)
+
+        dispatch 注册：
+          vLLM/SGLang 场景：TP 组内只有 infer_tp_rank=0 且 infer_pp_rank=0 的卡返回结果
+          HF rollout：每张卡独立返回（通常单卡测试用）
+        """
         from torch.distributed.device_mesh import init_device_mesh
 
-        # 1. parse rollout and huggingface model config
+        # 解析推理相关 config 到 dataclass（带类型检查）
         rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model, dataclass_type=HFModelConfig)
         self.model_config = model_config
 
-        # 2. build rollout device mesh
+        # ── 构建推理 device_mesh ──────────────────────────────────────────────
+        # tensor_model_parallel_size × data_parallel_size = 单 TP 组内的 GPU 数
+        # pipeline_model_parallel_size = PP 层数
         infer_tp = self.config.rollout.tensor_model_parallel_size * self.config.rollout.data_parallel_size
         infer_pp = self.config.rollout.pipeline_model_parallel_size
-        infer_world_size = infer_tp * infer_pp
-        dp = self.world_size // infer_world_size
+        infer_world_size = infer_tp * infer_pp     # 一个推理实例占的 GPU 数
+        dp = self.world_size // infer_world_size   # 同时运行的推理实例数（数据并行）
         assert self.world_size % infer_world_size == 0, (
             f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
         )
+        # 3D mesh：第 0 维区分不同推理实例（dp），第 1 维是 TP 组内序号，第 2 维是 PP 阶段
         rollout_device_mesh = init_device_mesh(
             device_name, mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
         )
         rollout_name = self.config.rollout.name
-
         self.rollout_device_mesh = rollout_device_mesh
 
+        # 注册 dispatch：只有 TP rank 0 且 PP rank 0 的卡收/发数据（其他卡只做计算）
         if rollout_name == "hf":
             self._register_dispatch_collect_info("rollout", dp_rank=self.rank, is_collect=True)
         else:
@@ -725,14 +993,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "rollout", dp_rank=rollout_device_mesh["dp"].get_local_rank(), is_collect=is_collect
             )
 
-        # 4. build rollout model
+        # ── 创建推理引擎实例 ──────────────────────────────────────────────────
+        # get_rollout_class(name, mode)：
+        #   name = "vllm" / "sglang" / "hf"
+        #   mode = "async"（生产，ray async actor）/ "sync"（已废弃）
         log_gpu_memory_usage(f"Before building {self.config.rollout.name} rollout", logger=logger)
         self.rollout = get_rollout_class(rollout_config.name, rollout_config.mode)(
             config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
         )
         log_gpu_memory_usage(f"After building {self.config.rollout.name} rollout", logger=logger)
 
-        # Full params
+        # ── 设置 FSDP state_dict_type，供 rollout_mode 收集全量参数用 ─────────
+        # 单卡：FULL_STATE_DICT（参数在 rank 0 聚合，方便直接传给 vLLM）
+        # 多卡：SHARDED_STATE_DICT（每 rank 只收集自己的分片，再在 rollout_mode 里逐层聚合）
         if torch.distributed.get_world_size() == 1 and fsdp_version(self.actor_module_fsdp) == 1:
             FSDP.set_state_dict_type(
                 self.actor_module_fsdp,
@@ -746,18 +1019,40 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 state_dict_config=ShardedStateDictConfig(),
             )
 
-        # used for LoRA
+        # LoRA 相关：base_sync_done=False 表示 base 参数还没同步给推理引擎（首次需要）
+        # load_format="dummy" 时 vLLM 不加载权重，故 base 仍需同步
         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
+        # layered_summon：逐层 all-gather 参数，避免显存峰值（大模型 LoRA 时常开）
         self.layered_summon = self.config.rollout.get("layered_summon", False)
+        # peft_merge=True：LoRA 参数合并到 base 权重后再传给 vLLM（vLLM 不感知 LoRA 结构）
         self.peft_merge: bool = model_config.lora.get("merge", False)
 
-        # 5. switch to trainer mode
-        # NOTE: It's critical that hybrid engine in trainer mode initially to load checkpoint.
-        # For async mode, we can't call run_until_complete here, so we will switch to trainer mode in AgentLoopManager.
-        # Note: sync mode is deprecated and rejected in RolloutConfig.__post_init__
-
     async def rollout_mode(self):
-        """Context switch hybridengine to rollout mode."""
+        """
+        【异步方法】HybridEngine 从训练模式切换到推理（rollout）模式。
+
+        这是 verl HybridEngine 最核心的上下文切换，每次 generate_sequences 前调用一次。
+        对应的反向切换是 trainer_mode()（在 generate_sequences 结束后调用）。
+
+        切换流程（关键步骤）：
+        ┌──────────────────────────────────────────────────────────────────────┐
+        │ 1. aggressive_empty_cache → 释放 CUDA cache，让 vLLM 能看到空闲显存 │
+        │ 2. load_fsdp_model_to_gpu → 若 param_offload，把模型从 CPU 搬回 GPU │
+        │ 3. 收集参数（三种情况）                                              │
+        │    · LoRA + peft_merge   → collect_merged_lora_params（合并后全量）  │
+        │    · LoRA + no merge     → collect_lora_params（delta 参数）         │
+        │    · 普通模型            → actor_module_fsdp.state_dict()            │
+        │ 4. convert_weight_keys   → HF 参数名 → vLLM 期望的参数名映射        │
+        │ 5. offload_fsdp_model_to_cpu → 训练参数卸到 CPU，腾出显存给 vLLM    │
+        │ 6. rollout.resume(tags=["weights"]) → 恢复 vLLM 引擎（sleep_level=2）│
+        │ 7. rollout.update_weights → 把收集的参数传给 vLLM/SGLang             │
+        │ 8. rollout.resume(tags=["kv_cache"]) → 恢复 KV cache               │
+        └──────────────────────────────────────────────────────────────────────┘
+
+        为什么是 async？
+          vLLM 的 update_weights / resume 本身是 async 接口；
+          Actor Worker 在 Ray async Actor 模式下通过 asyncio event loop 调用。
+        """
         aggressive_empty_cache(force_sync=True)
 
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
@@ -886,9 +1181,30 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
+        """
+        【RPC 方法 - 对外暴露】真正初始化模型、推理引擎、checkpoint manager。
+
+        dispatch_mode=ONE_TO_ALL：Driver 把同一份（无参数）调用广播给所有 Worker，
+        各 Worker 各自在自己的 GPU 上独立执行（无参数传递，每个 Worker 自己从本地路径加载权重）。
+
+        执行顺序：
+          1. 外部库导入（custom_module 等）
+          2. QAT 配置初始化
+          3. _build_model_optimizer → actor FSDP 模型 + optimizer + lr_scheduler
+          4. offload_fsdp_model_to_cpu（若开 param_offload）
+          5. 构建 DataParallelPPOActor（封装 update_policy / compute_log_prob）
+          6. _build_rollout（若 _is_rollout）→ vLLM/SGLang 推理引擎
+          7. 单独构建 ref_module_fsdp（若 _is_ref 且非 LoRA）
+          8. 构建 FSDPCheckpointManager
+          9. aggressive_empty_cache（释放 CUDA cache，让 vLLM 看到空闲显存）
+
+        为什么在 init_model 里才加载模型（而不是 __init__）？
+          __init__ 在 Ray Actor 启动时立即执行，但 Ray 可能还没分配 PlacementGroup bundle；
+          init_model 是通过 RPC 调用的，此时 PG 已确认，NCCL 已初始化，可以安全分配 GPU 显存。
+        """
         from verl.workers.actor import DataParallelPPOActor
 
-        # This is used to import external_lib into the huggingface systems
+        # 加载用户指定的外部库（如自定义 attention 实现）到 HF transformers 注册表
         import_external_libs(self.config.model.get("external_lib", None))
 
         # Initialize QAT config before _build_model_optimizer
@@ -958,6 +1274,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self._build_rollout(trust_remote_code=self.config.model.get("trust_remote_code", False))
 
         if self._is_ref:
+            # ref policy 路径：默认与 actor 同路径（相同初始权重），也可单独指定（不同初始化）
             ref_model_path = self.config.model.path
             ref_model = self.config.ref.get("model", None)
             if ref_model is not None:
@@ -968,7 +1285,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             local_path = copy_to_local(ref_model_path, use_shm=use_shm)
             use_prefix_grouper = hasattr(self.config, "actor") and self.config.actor.get("use_prefix_grouper", False)
 
-            # TiledMLP for ref model: use ref config if specified, otherwise use actor config
+            # ref TiledMLP：优先用 ref 自己的配置，没有则继承 actor 的配置
             ref_tiled_mlp_config = self.config.ref.get("tiled_mlp", None)
             if ref_tiled_mlp_config is None:
                 ref_tiled_mlp_config = self.config.model.get("tiled_mlp", {})
@@ -1027,21 +1344,48 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update")
     def update_actor(self, data: DataProto):
+        """
+        【RPC 方法】PPO actor 梯度更新，对应训练循环的 "update policy" 阶段。
+
+        dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor")：
+          按 actor 的 DP 维度切分 DataProto，每个 DP rank 收到自己的 mini-batch 子集。
+          collect 时把各 rank 返回的 metrics 合并（通常取均值）。
+
+        执行流程：
+          1. 若 param_offload → load_fsdp_model_to_gpu（把 CPU 参数搬回 GPU）
+          2. 若 optimizer_offload → load_fsdp_optimizer
+          3. with ulysses_sharding_manager：进入 SP 上下文（非 SP 时 no-op）
+          4. actor.update_policy(data) → 多个 PPO epoch × micro batch 的 forward-backward-step
+          5. 计算 MFU（Model FLOPs Utilization）= 实际 flops / 峰值 flops
+          6. lr_scheduler.step()
+          7. 若有 offload → 再次卸回 CPU
+
+        Args:
+            data: DataProto，包含 input_ids / attention_mask / old_log_probs / advantages / returns 等
+
+        Returns:
+            DataProto(meta_info={"metrics": {...}})，含 actor/loss、mfu 等训练指标
+        """
         assert self._is_actor
         if self._is_offload_param:
+            # 训练前把 FSDP 分片参数从 CPU 搬回 GPU
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
         if self._is_offload_optimizer:
+            # 优化器状态（Adam m/v）从 CPU 搬回 GPU
             load_fsdp_optimizer(optimizer=self.actor_optimizer, device_id=get_device_id())
 
         with self.ulysses_sharding_manager:
-            data = data.to("cpu")  # data will to device with each micro batch on actor.update_policy
+            # data 先 to("cpu")：DataParallelPPOActor 内部按 micro_batch 逐块 to(device)，
+            # 避免一次性把整个 mini_batch 搬到 GPU 导致显存峰值过高
+            data = data.to("cpu")
             data.meta_info.setdefault("pad_token_id", self.tokenizer.pad_token_id)
-            # perform training
             with Timer(name="update_policy", logger=None) as timer:
+                # update_policy 内部：多轮 PPO epoch × 梯度累积，包含 loss / clip / entropy
                 metrics = self.actor.update_policy(data=data)
             delta_time = timer.last
             global_num_tokens = data.meta_info["global_token_num"]
             images_seqlens = data.meta_info.get("images_seqlens", None)
+            # MFU 计算：理论 FLOPS / (GPU 峰值 TFLOPS × 时间 × world_size)
             estimated_flops, promised_flops = self.flops_counter.estimate_flops(
                 global_num_tokens, delta_time, images_seqlens=images_seqlens
             )
@@ -1056,9 +1400,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             metrics["actor/lr"] = lr.item() if torch.is_tensor(lr) else lr
             self.actor_lr_scheduler.step()
 
-            # TODO: here, we should return all metrics
             output = DataProto(meta_info={"metrics": metrics})
-
             output = output.to("cpu")
 
         if self._is_offload_param:
@@ -1073,7 +1415,28 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="rollout"))
     @DistProfiler.annotate(color="red", role="rollout_generate")
     def generate_sequences(self, prompts: DataProto):
-        # Support all hardwares
+        """
+        【RPC 方法】vLLM/SGLang 推理生成，对应训练循环的 "rollout" 阶段。
+
+        dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="rollout")：
+          按 rollout 的 DP 维度切分 prompts，每个推理实例（dp_rank）处理其子集。
+          collect 时把各实例产生的 sequences 合并（cat 在 batch 维度）。
+
+        执行流程（HybridEngine 模式，_is_actor=True）：
+          1. rollout_mode()   → FSDP 参数收集 → 卸到 CPU → 传给 vLLM → 等待 vLLM ready
+          2. rollout.generate_sequences(prompts) → vLLM/SGLang 产生 tokens + log_probs
+          3. trainer_mode()   → vLLM 参数释放 / sleep → FSDP 模型从 CPU 搬回 GPU
+
+        纯 rollout 模式（_is_actor=False）：
+          跳过 rollout_mode/trainer_mode 切换，直接推理（vLLM 持续占 GPU）
+
+        Args:
+            prompts: DataProto，包含 input_ids / attention_mask / position_ids 等
+
+        Returns:
+            DataProto，在原 prompts 基础上追加 responses / response_length /
+            old_log_probs（从推理引擎读回的 token-level log-prob）等字段
+        """
         assert self._is_rollout
         prompts = prompts.to(get_device_id())
 
@@ -1123,8 +1486,27 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     def compute_log_prob(self, data: DataProto):
-        # when is_lora is True, we use the actor without lora applied to calculate the log_prob
-        # which is mostly used for ref log_prob calculation
+        """
+        【RPC 方法】用 actor FSDP 模型计算 token-level log-prob。
+
+        有两种调用方：
+          1. 来自 RayPPOTrainer.compute_log_prob：计算 actor 当前策略的 old_log_probs
+             （rollout 后立即调用，用于后续 PPO ratio 计算）
+          2. 来自 compute_ref_log_prob（LoRA 模式）：关闭 LoRA adapter，
+             用"裸 base 模型"计算 ref log_prob
+
+        dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor")：
+          按 actor DP rank 切分 data，各自计算后 collect 合并。
+
+        LoRA 逻辑（is_lora=True 时）：
+          · data.meta_info["is_lora"] = True → 用 adapter_ctx 关闭 LoRA → 计算 ref log_prob
+          · 返回字段 "ref_log_prob" 而非 "old_log_probs"
+
+        Returns:
+            DataProto，含以下字段之一：
+              · old_log_probs + entropys（正常 actor log_prob）
+              · ref_log_prob（LoRA ref 路径）
+        """
         assert self._is_actor
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
@@ -1175,13 +1557,33 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="olive", role="ref_compute_log_prob")
     def compute_ref_log_prob(self, data: DataProto):
+        """
+        【RPC 方法】计算参考策略（ref policy）的 token-level log-prob，用于 KL 散度约束。
+
+        两种实现路径（互斥）：
+
+        路径 A：LoRA 模式（_is_lora=True）
+          · 参考策略 = 去掉 LoRA adapter 的 base 模型（无需单独 ref_module）
+          · 设置 data.meta_info["is_lora"] = True 后复用 compute_log_prob()
+          · 节省显存：不需要额外一份 ref 参数
+
+        路径 B：独立 ref 模型（_is_ref=True 且非 LoRA）
+          · 使用 self.ref_policy（FSDP 包裹，CPUOffload=True）
+          · 推理后手动 reshard FSDP root module（避免参数残留在 GPU 上）
+
+        为什么 compute_ref_log_prob 在 actor mesh 上 dispatch？
+          · 在 actor_rollout_ref 角色下 actor 和 ref 在同一进程；
+          · 用 actor 的 DP 划分方式切分 data，与 actor 保持一致
+
+        Returns:
+            DataProto，含 "ref_log_prob" 字段（同位置 token 的 ref policy log-prob）
+        """
         if self._is_lora:
-            # if _is_lora, actor without lora applied is the ref
+            # LoRA 路径：base 模型 = ref policy，设标记后复用 compute_log_prob
             data.meta_info["is_lora"] = True
             return self.compute_log_prob(data)
         assert self._is_ref
-        # else:
-        # otherwise, the class have a standalone ref model
+        # 独立 ref 模型路径
 
         micro_batch_size = self.config.ref.log_prob_micro_batch_size_per_gpu
         data.meta_info["micro_batch_size"] = micro_batch_size
@@ -1208,9 +1610,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        """
+        【RPC 方法】保存 actor checkpoint（模型 + optimizer + lr_scheduler + tokenizer）。
+
+        dispatch_mode=ONE_TO_ALL：Driver 把同一份调用广播给所有 Worker，
+        各 Worker 各自负责保存自己的分片（SHARDED_STATE_DICT 模式）或 rank 0 汇总（FULL_STATE_DICT）。
+
+        LoRA 额外保存：
+          · adapter 参数单独保存到 {local_path}/lora_adapter/ 目录
+          · layered_summon_lora_params：逐层 all-gather LoRA 参数，peak 显存更低
+
+        offload 注意事项：
+          · 保存前 load 回 GPU，保存后重新 offload 到 CPU
+        """
         from verl.utils.logger import log_with_rank
 
-        # only support save and load ckpt for actor
+        # 只有 actor 角色需要保存（rollout/ref 只读，不更新参数）
         assert self._is_actor
 
         if self._is_offload_param:
@@ -1257,12 +1672,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+        """
+        【RPC 方法】从 local_path 加载 actor / rollout checkpoint，支持断点续训。
+
+        local_path=None 的语义：
+          · 说明没有历史 checkpoint（首次启动），直接执行 offload（若有）后返回。
+          · 不是 error，是正常的"从头训练"路径。
+
+        del_local_after_load=True：
+          · 加载后删除本地文件（减少磁盘占用），通常在 HDFS 场景下用。
+        """
         assert self._is_actor or (not self._is_actor and self._is_rollout), (
             f"Checkpoint loading is only supported for Actor or standalone Rollout Workers, but got "
             f"{self._is_actor} and {self._is_rollout}"
         )
 
-        # No checkpoint to load, just offload the model and optimizer to CPU
+        # local_path=None 表示从头训练，无需加载；仍需执行 offload 以与训练流程状态一致
         if local_path is None:
             if self._is_offload_param:
                 offload_fsdp_model_to_cpu(self.actor_module_fsdp)
@@ -1311,7 +1736,32 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
 @deprecated("legacy worker implementation is deprecated and will be removed in v0.8.0")
 class CriticWorker(Worker, DistProfilerExtension):
+    """
+    【Critic Worker 类】专门负责价值函数（V(s)）的前向推理和梯度更新。
+
+    与 ActorRolloutRefWorker 的区别：
+      · Critic 不做 rollout（无 vLLM），没有 HybridEngine 模式切换逻辑
+      · Critic 模型是 AutoModelForTokenClassification 变体（每个 token 输出一个 scalar value）
+        通过 load_valuehead_model 加载，在模型头部加 1 维线性层
+      · config 类型是 FSDPCriticConfig（与 actor 的 DictConfig 不同，已 dataclass 化）
+
+    主要方法：
+      init_model       → 加载 Critic FSDP 模型 + optimizer + CheckpointManager
+      compute_values   → 前向计算 V(s_t)（无梯度，用于 GAE advantage 计算）
+      update_critic    → PPO critic 梯度更新（最小化 value loss）
+      save/load_checkpoint
+    """
+
     def __init__(self, config: FSDPCriticConfig):
+        """
+        【构造函数】与 ActorRolloutRefWorker.__init__ 结构相同，但配置来源不同。
+
+        注意事项：
+          · 仅初始化 torch.distributed、device_mesh、batch size 归一化
+          · 模型加载在 init_model() 中（RPC 调用时）
+          · 与 Actor colocate 时，若 Actor 已调用 init_process_group，这里会跳过（已初始化判断缺失）
+            → 实际上 colocate 场景下是同一 Ray Actor 进程，共享 process_group
+        """
         Worker.__init__(self)
         omega_profiler_config = config.get("profiler", {})
         profiler_config = omega_conf_to_dataclass(omega_profiler_config, dataclass_type=ProfilerConfig)
@@ -1328,6 +1778,7 @@ class CriticWorker(Worker, DistProfilerExtension):
 
         self.config = config
         if not torch.distributed.is_initialized():
+            # Critic 单独部署时自己初始化 process_group
             torch.distributed.init_process_group(
                 backend=get_nccl_backend(),
                 timeout=datetime.timedelta(seconds=self.config.get("nccl_timeout", 600)),
@@ -1335,7 +1786,7 @@ class CriticWorker(Worker, DistProfilerExtension):
             )
         self.config: FSDPCriticConfig = config
 
-        # build device mesh for Ulysses Sequence Parallel
+        # ── device_mesh（与 Actor 逻辑相同）─────────────────────────────────────
         world_size = torch.distributed.get_world_size()
         from torch.distributed.device_mesh import init_device_mesh
 
@@ -1393,7 +1844,21 @@ class CriticWorker(Worker, DistProfilerExtension):
         self.use_orig_params = self.config.model.fsdp_config.get("use_orig_params", False)
 
     def _build_critic_model_optimizer(self, config: FSDPCriticConfig):
-        # the following line is necessary
+        """
+        【私有方法】构建 Critic 模型（value head）+ FSDP 包裹 + optimizer + lr_scheduler。
+
+        与 ActorRolloutRefWorker._build_model_optimizer 的主要区别：
+          1. 使用 load_valuehead_model 而非 AutoModelForCausalLM.from_pretrained
+             → 加载后在模型顶部添加 1 个线性层（num_labels=1），输出 scalar value
+          2. Critic 的 tokenizer 路径是 config.model.tokenizer_path，可与 actor 不同
+             （例如 Critic 用不同 tokenizer 的模型，但实际训练常与 Actor 一致）
+          3. Critic 不需要 rollout 引擎，无 HybridEngine 逻辑
+          4. forward_micro_batch_size：Critic 的前向推理 batch size（compute_values 用）
+             与 ppo_micro_batch_size（反向 update 用）分开控制
+
+        Returns:
+            (critic_module_fsdp, critic_optimizer, critic_lr_scheduler)
+        """
         from torch.distributed.fsdp import MixedPrecision
 
         from verl.utils.model import load_valuehead_model, print_model_size
@@ -1401,9 +1866,8 @@ class CriticWorker(Worker, DistProfilerExtension):
 
         use_shm = config.model.get("use_shm", False)
         local_path = copy_to_local(config.model.path, use_shm=use_shm)
-        # note that the tokenizer between actor and critic may be different. So override tokenizer info with actor info
-        # using random initialized model from any architecture. May not be the same as Actor.
-
+        # Critic tokenizer 路径独立配置：通常与 Actor 一致，但允许使用不同 tokenizer 的 Critic 模型
+        # tokenizer 用于 pad_token_id 等，不影响 value 计算本身
         tokenizer_path = copy_to_local(config.model.tokenizer_path, use_shm=use_shm)
         self.tokenizer = hf_tokenizer(tokenizer_path, trust_remote_code=config.model.get("trust_remote_code", False))
         self.processor = hf_processor(tokenizer_path, trust_remote_code=config.model.get("trust_remote_code", False))
@@ -1643,7 +2107,11 @@ class CriticWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
-        # This is used to import external_lib into the huggingface systems
+        """
+        【RPC 方法】初始化 Critic 模型 + DataParallelPPOCritic + CheckpointManager。
+
+        ONE_TO_ALL：广播给所有 Critic Worker，各自加载权重并初始化 FSDP。
+        """
         import_external_libs(self.config.model.get("external_lib", None))
 
         from verl.workers.critic import DataParallelPPOCritic
@@ -1659,6 +2127,7 @@ class CriticWorker(Worker, DistProfilerExtension):
             offload_fsdp_optimizer(optimizer=self.critic_optimizer)
             log_gpu_memory_usage("After offload critic optimizer during init", logger=logger)
 
+        # DataParallelPPOCritic：封装 compute_values / update_critic 逻辑（micro batch 循环）
         self.critic = DataParallelPPOCritic(
             config=self.config, critic_module=self.critic_module, critic_optimizer=self.critic_optimizer
         )
@@ -1676,15 +2145,30 @@ class CriticWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="critic"))
     @DistProfiler.annotate(color="cyan", role="compute_values")
     def compute_values(self, data: DataProto):
+        """
+        【RPC 方法】用 Critic 模型前向计算 token-level value V(s_t)。
+
+        在训练循环中的位置：
+          rollout → compute_reward → compute_ref_log_prob → **compute_values** → compute_advantage → update_actor/critic
+
+        dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="critic")：
+          按 critic DP rank 切分 data。
+
+        注意：此函数仅做前向，不计算梯度（torch.no_grad() 在 DataParallelPPOCritic 内部）。
+        forward_micro_batch_size 与 ppo_micro_batch_size 分开，允许前向用更大 batch（无梯度时显存更省）。
+
+        Returns:
+            DataProto，含 "values" 字段（shape: [batch, seq_len]）
+        """
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.critic_module)
+        # forward_micro_batch_size_per_gpu：无梯度的前向推理 micro batch（可比 ppo_micro 更大）
         micro_batch_size = self.config.forward_micro_batch_size_per_gpu
         data.meta_info["micro_batch_size"] = micro_batch_size
         data.meta_info["max_token_len"] = self.config.forward_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = self.config.use_dynamic_bsz
-        # perform forward computation
         with self.ulysses_sharding_manager:
-            data = data.to("cpu")  # data will to device with each micro batch on critic.compute_values
+            data = data.to("cpu")  # 逐 micro batch 搬到 GPU
             values = self.critic.compute_values(data=data)
             output = DataProto.from_dict(tensors={"values": values})
 
@@ -1696,14 +2180,21 @@ class CriticWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="critic"))
     @DistProfiler.annotate(color="pink", role="critic_update")
     def update_critic(self, data: DataProto):
+        """
+        【RPC 方法】PPO Critic 梯度更新，最小化 value loss（clipped value loss）。
+
+        dispatch_mode 同 compute_values，按 critic DP rank 切分。
+
+        Returns:
+            DataProto(meta_info={"metrics": {...}})，含 critic/loss、mfu 等指标
+        """
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.critic_module)
         if self._is_offload_optimizer:
             load_fsdp_optimizer(optimizer=self.critic_optimizer, device_id=get_device_id())
 
-        # perform forward computation
         with self.ulysses_sharding_manager:
-            data = data.to("cpu")  # data will to device with each micro batch on critic.update_critic
+            data = data.to("cpu")  # 逐 micro batch 搬到 GPU
             with Timer(name="update_critic", logger=None) as timer:
                 metrics = self.critic.update_critic(data=data)
             delta_time = timer.last
@@ -1728,6 +2219,7 @@ class CriticWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        """【RPC 方法】保存 Critic checkpoint，同 ActorRolloutRefWorker.save_checkpoint 逻辑。"""
         import torch
 
         if self._is_offload_param:
@@ -1743,6 +2235,7 @@ class CriticWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True):
+        """【RPC 方法】加载 Critic checkpoint，del_local_after_load 默认 True（HDFS 场景）。"""
         import torch
 
         if self._is_offload_param:
@@ -1762,7 +2255,37 @@ class CriticWorker(Worker, DistProfilerExtension):
 
 # ================================= Async related workers =================================
 class AsyncActorRolloutRefWorker(ActorRolloutRefWorker):
+    """
+    【异步 Actor Worker 类】在 ActorRolloutRefWorker 基础上新增 async update_weights 方法。
+
+    为什么需要 Async 版本？
+      · 标准 PPO 中，rollout → update_actor 是串行的（rollout 结束后才能更新 actor）
+      · Async RL（如 RLVR / 在线 DPO）中，rollout 与 actor 更新可以部分重叠（overlap）：
+          · Actor 在更新参数的同时，vLLM 引擎仍可以用旧参数跑下一批 rollout
+          · update_weights 完成后 vLLM 切换到新参数
+      · blocking=False：这个 RPC 调用是非阻塞的；Driver 发出调用后立刻收到 ObjectRef，
+        不等待真正完成，允许 Driver 继续调度其他任务（如下一批 compute_reward）
+
+    调用链：
+      RayPPOTrainer.fit() 在异步模式下调用 actor_rollout_wg.update_weights.remote()
+        → AsyncActorRolloutRefWorker.update_weights()
+          → await self.rollout_mode()     （收集 FSDP 参数 → 传给 vLLM）
+      在此 await 期间，Driver 的 event loop 可以继续处理其他 RPC
+    """
+
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
+        """
+        【异步 RPC 方法】执行 rollout_mode 权重同步：FSDP 参数 → vLLM 引擎。
+
+        blocking=False：Driver 侧不会阻塞等待此方法完成，而是收到 ObjectRef 后继续执行。
+        调用方通过 ray.get(ref) 在需要时才同步等待（例如下一次 generate_sequences 前）。
+
+        Args:
+            global_steps: 当前训练步数（日志用，不影响权重同步逻辑）
+
+        Returns:
+            True（表示权重同步完成，ray.get() 后可验证）
+        """
         await self.rollout_mode()
         return True

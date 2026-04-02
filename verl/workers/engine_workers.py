@@ -11,6 +11,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""
+================================================================================
+【教师导读】engine_workers.py —— 新引擎路径下的 Ray Worker（use_legacy_worker_impl=disable）
+================================================================================
+
+本文件里的类会在 **GPU Ray Actor 进程**里实例化（由 RayWorkerGroup 按 world_size 起多个副本）。
+Driver 侧（RayPPOTrainer）通过 WorkerGroup 调用这里被 @register 装饰的方法 → 底层是 Ray RPC。
+
+核心类两个：
+  1) TrainingWorker
+     - 包装 EngineRegistry.new(...) 得到的 BaseEngine（FSDP2/Megatron/…）
+     - train_batch / infer_batch：一次前向或训练步；mesh_name=\"train\" 与 DP/TP 切分有关
+  2) ActorRolloutRefWorker
+     - 组合 TrainingWorker（actor/ref）+ BaseRollout（vLLM/SGLang/…）
+     - init_model 按 role 字符串决定建哪些子模块
+     - update_weights：训练权重同步到推理引擎（async）
+
+与 legacy fsdp_workers 的区别：
+  - 数据多用 TensorDict + remove padding；RayPPOTrainer 在 RPC 前常做 left_right_2_no_padding
+  - Loss 通过 set_loss_fn(partial(ppo_loss, ...)) 注入
+
+阅读顺序建议：TrainingWorker.__init__ → train_batch → ActorRolloutRefWorker.init_model → update_actor
+================================================================================
+"""
 import functools
 import logging
 import os
@@ -57,7 +81,15 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def _with_routing_replay_flag(enabled: bool):
-    """Decorator to set 'enable_routing_replay' flag on the data TensorDict."""
+    """
+    【装饰器】在调用 actor/ref 的 infer 前，往 TensorDict 写入 enable_routing_replay（MoE 路由复现相关）。
+
+    Args:
+        enabled: True 表示本段前向需要记录/复用路由（Megatron router_replay 开启时由外层 self.enable_routing_replay 控制是否写入）。
+
+    Returns:
+        装饰器函数 decorator(func)。
+    """
 
     def decorator(func):
         @functools.wraps(func)
@@ -73,12 +105,23 @@ def _with_routing_replay_flag(enabled: bool):
 
 class TrainingWorker(Worker, DistProfilerExtension):
     """
-    TrainingWorker provides a Tinker-like API (https://thinkingmachines.ai/tinker/) as a RayWorkerGroup
-    to a single controller. Currently, we only provide more coarse grained APIs,
-    and do not provide exact APIs as Tinker does. But this can be added in the future.
+    【训练 Worker】把具体后端（FSDP/Megatron/…）藏在 self.engine 后面，对上层暴露统一 API。
+
+    设计参考 Tinker 的粗粒度接口（train_batch / infer_batch），便于单控制器驱动。
+
+    【中文要点】
+      · 继承 Worker：获得 rank、world_size 及 Ray 侧 dispatch 注册能力。
+      · mesh_name=\"train\"：与 @register(..., make_nd_compute_dataproto_dispatch_fn(\"train\")) 一致，用于 DataProto 切分。
+      · loss_fn 由外部 set_loss_fn 注入（Critic 用 value_loss，Actor 用 ppo_loss）。
     """
 
     def __init__(self, config: TrainingWorkerConfig):
+        """
+        构造 TrainingWorker：初始化分布式进程组、构建 Engine、注册本 rank 在 train mesh 上的 dispatch 信息。
+
+        Args:
+            config: TrainingWorkerConfig（含 model_config、engine_config、optim、checkpoint）。
+        """
         Worker.__init__(self)
 
         from verl.workers.engine import BaseEngine, EngineRegistry
@@ -88,8 +131,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         if is_npu_available:
             os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
 
+        # 使用环境变量 MASTER_ADDR 等连接 torch.distributed（由 RayWorkerGroup._create_worker 写入）
         initialize_global_process_group_ray(timeout_second=None)
 
+        # 绑定 NUMA 节点，减少多 socket 机器上的跨节点访存（可选优化）
         set_numa_affinity()
 
         self.config = config
@@ -106,13 +151,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     "engine_config is not provided and auto_select_engine_optim_fn is not set. "
                     "Cannot determine engine backend."
                 )
-            # Support automatically select engine backend given model config
+            # 由回调根据模型规模/设备自动选 fsdp2 或 megatron 等，并生成对应 optim 配置
             self.engine_config, self.optimizer_config = self.config.auto_select_engine_optim_fn(
                 self.model_config, self.device_name
             )
 
-        # we use the one defined in model
-        # TODO: this is not elegant and should refactor later
+        # 去 padding 训练：与 model 配置保持一致（引擎侧会用到）
         self.engine_config.use_remove_padding = self.model_config.use_remove_padding
         self.engine_config.use_fused_kernels = self.model_config.use_fused_kernels
 
@@ -128,6 +172,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         )
 
         self.model_config.model_type = self.config.model_type
+        # 工厂：按 model_type + strategy 实例化具体 Engine（见 workers/engine/ 下各子模块）
         self.engine: BaseEngine = EngineRegistry.new(
             model_type=self.config.model_type,
             backend=self.engine_config.strategy,
@@ -137,7 +182,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             checkpoint_config=self.checkpoint_config,
         )
 
-        # build dispatch info
+        # 向 Worker 基类注册：本 rank 在 \"train\" 并行 mesh 下的 dp_rank 以及是否负责「收集」张量到 Driver
         self._register_dispatch_collect_info(
             mesh_name="train",
             dp_rank=self.engine.get_data_parallel_rank(),
@@ -150,7 +195,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
-        """Manual control of load/offload"""
+        """
+        【ONE_TO_ALL】每个 rank 同样调用：把模型/优化器迁到 cpu 或 accelerator。
+
+        Args:
+            device: \"cpu\" 或 \"device\"（后者解析为 cuda/npu 等）。
+            model / optimizer / grad：分别控制是否移动各部分。
+        """
         assert device in ["cpu", "device"]
 
         if device == "device":
@@ -160,24 +211,31 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_loss_fn(self, loss_fn):
+        """注入 PPO / value / distill 等损失闭包；train_batch 会调用 self.loss_fn。"""
         self.loss_fn = loss_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
         """
-        Reset the model engine to the initial state. If the engine is not initialized,
-        we initialize it. Otherwise, reload ckpt and reset states
+        【ONE_TO_ALL】加载权重、建优化器；首次与重复调用语义由具体 Engine 实现。
+
+        Critic/Actor 在 init_workers 末尾会调一次，相当于「把引擎拉到可训练状态」。
         """
         self.engine.initialize()
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
+        【内部】对 engine 返回的 dict 做 DP all_reduce / allgather，并计算 MFU 等指标。
 
         Args:
-            output: a dictionary containing loss, model_outputs and metrics
+            output: 含 loss、metrics、model_output 等；本函数会 pop 并改写。
+            global_token_num: 本批 token 数列表，用于算吞吐量。
+            delta_time: 前向+反传耗时（秒）。
+            forward_only: True 时 MFU 公式会除 3（仅推理近似）。
+            images_seqlens: 多模态图像 token 长度，可选。
 
         Returns:
-
+            TensorDict：仅 non_tensor 里带 metrics；训练时常去掉 model_output。
         """
         # TODO: whether to log memory
         # metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024 ** 3)
@@ -185,9 +243,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024 ** 3)
 
         metrics: dict = output.pop("metrics")
-        # perform all gather in dp group to ensure that it's correct.
-        # Here each metric in metrics can be a list (micro-batch metrics) or a singleton
-        # we should always sum the loss of each micro-batch as we scale by global_bsz/global_token
+        # 多个 micro-batch 的 loss 先在本 rank 求和，再在 DP 组内平均，与全局 batch 缩放一致
         loss = torch.sum(torch.tensor(output.pop("loss"), device=self.device_name))
         dp_group = self.engine.get_data_parallel_group()
         if dp_group is not None:
@@ -230,13 +286,18 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def train_mini_batch(self, data: TensorDict) -> TensorDict:
-        """Split a batch into N mini-batches run for multiple epochs
+        """
+        【PPO 多 epoch / mini-batch】把当前 DP 上的大批拆成 iterator，多次调用 train_batch。
+
+        教学要点：
+          · mini_batch_size 或 num_mini_batch 二选一，与 get_data_parallel_size() 对齐。
+          · 只有 is_mp_src_rank_with_outputs() 的 rank 返回非 None（其余 rank 仍参与计算但不上报 metrics）。
 
         Args:
-            data:
+            data: 含 input_ids 等；non_tensor 里带 mini_batch_size、epochs、seed 等控制项。
 
         Returns:
-
+            CPU 上的 TensorDict（metrics）或 None。
         """
         maybe_fix_3d_position_ids(data)
         batch_size_per_dp = data.shape[0]
@@ -316,14 +377,22 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def train_batch(self, data: TensorDict) -> TensorDict:
+        """
+        【单次训练步】engine.train_batch + lr_scheduler_step（若标记）+ _postprocess_output。
+
+        Args:
+            data: 已带好 global_token_num、可选 engineering 默认键的 TensorDict。
+
+        Returns:
+            含 metrics 的 TensorDict（.cpu()）或 None（非收集 rank）。
+        """
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
-        # global_token_num should be a list of number of tokens of each seq in this batch
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
-        # inject engineering parameters if not specified
+        # 若 Driver 未传，则用引擎配置补全动态 batch、micro batch、最大长度等
         default_keys = dict(
             use_remove_padding=self.model_config.use_remove_padding,
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
@@ -371,7 +440,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def infer_batch(self, data: TensorDict) -> TensorDict:
-        # add mfu calculator
+        """
+        【推理 / 算 logprob】eval_mode 下 engine.infer_batch；可选关 LoRA adapter 算 ref。
+
+        Args:
+            data: non_tensor 可含 compute_loss、no_lora_adapter、global_token_num 等。
+
+        Returns:
+            CPU TensorDict 或 None。
+        """
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
@@ -417,23 +494,39 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        """【全 rank 同步】委托 engine 写盘（各 rank 可能写分片，仅 rank0 写 manifest 视实现而定）。"""
         return self.engine.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+        """【全 rank 同步】从本地或 HDFS 恢复权重与优化器。"""
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
-    """Hybrid worker that includes actor model, rollout and optional ref model.
-    For standalone actor or rollout, use ActorWorker or BaseRollout respectively.
+    """
+    【混合 Worker】同一 Ray Actor 进程内可包含：actor 训练引擎、ref 推理、rollout 推理引擎。
 
-    NOTE: ActorRolloutRefWorker no longer support spmd mode and run native server mode.
+    role 字符串（config 传入）决定实际构建哪些子模块：
+      - 含 \"actor\" → TrainingWorker(actor) + ppo_loss 或 distillation_ppo_loss
+      - 含 \"ref\" → TrainingWorker(ref)，mesh_name=\"ref\"
+      - 含 \"rollout\" → vLLM/SGLang 等 BaseRollout
+
+    与 legacy 的 AsyncActorRolloutRefWorker 对应；本类面向新 Engine + 原生 server 模式 rollout。
     """
 
     def __init__(
         self, config: DictConfig, role: str, distillation_config: Optional[DistillationConfig] = None, **kwargs
     ):
+        """
+        仅保存配置与 profiler；**不**加载模型。真正构建在 init_model()。
+
+        Args:
+            config: actor_rollout_ref 段的 DictConfig。
+            role: RayClassWithInitArgs 传入的字符串角色标记。
+            distillation_config: 可选蒸馏配置。
+            **kwargs: 预留扩展。
+        """
         Worker.__init__(self)
         self.config = config
         self.distillation_config = distillation_config
@@ -474,18 +567,23 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_loss_fn(self, loss_fn):
+        """转调 actor TrainingWorker.set_loss_fn（须在 init_model 之后）。"""
         self.actor.set_loss_fn(loss_fn=loss_fn)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
-        """Manual control of load/offload"""
+        """仅迁移 actor 子模块权重/优化器。"""
         self.actor.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
+        """
+        【重量级初始化】按 role 依次构建 ref / actor / rollout / checkpoint_engine。
+
+        调用时机：RayPPOTrainer.init_workers 末尾 actor_rollout_wg.init_model()，通常全集群同步调用。
+        """
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model)
 
-        # 1. build reference model
         if "ref" in self.role:
             # TODO: align ref config with actor config
             with open_dict(self.config.ref):
@@ -523,7 +621,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.ref.reset()
             self.set_dispatch_collect(mesh_name="ref", **self.ref.get_dispatch_collect())
 
-        # 2. build actor model
         if "actor" in self.role:
             actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
             actor_config.model_config = model_config
@@ -572,7 +669,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.actor.set_loss_fn(self.loss_fn)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
-        # 3. build rollout engine
         if "rollout" in self.role:
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
 
@@ -600,7 +696,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.layered_summon = self.config.rollout.get("layered_summon", False)
             self.peft_merge: bool = model_config.lora.get("merge", False)
 
-        # 4. build checkpoint engine
         if "actor" in self.role:
             checkpoint_engine_config = omega_conf_to_dataclass(self.config.rollout.checkpoint_engine)
             backend = checkpoint_engine_config.backend
@@ -617,6 +712,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="olive", role="ref_compute_log_prob")
     @_with_routing_replay_flag(enabled=False)
     def compute_ref_log_prob(self, data: TensorDict) -> TensorDict:
+        """【RPC】参考策略在 ref mesh 上算 logprob；供 KL 等使用。"""
         output = self.ref.infer_batch(data=data)
         return output.cpu() if output is not None else None
 
@@ -624,6 +720,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+        """【RPC】当前策略算 logprob/entropy（old_log_prob 路径）。"""
         output = self.actor.infer_batch(data)
 
         return output.cpu() if output is not None else None
@@ -632,34 +729,35 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update")
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
+        """【RPC】PPO 多步更新：内部 train_mini_batch 循环 epoch × mini-batch。"""
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+        """仅 actor 子模块支持；各 rank 同步加载。"""
         assert "actor" in self.role, "load_checkpoint only support actor role"
         self.actor.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        """仅 actor 子模块支持。"""
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
-        """Update weights from trainer to rollout.
+        """
+        【异步 RPC】把 actor 引擎里的权重推到 rollout（vLLM/SGLang）。
 
-        1. For sync training with colocated trainer and rollout, update rollout directly from model engine.
-           - before update_weights: rollout should be in sleep mode.
-           - after update_weights: rollout should be in wake_up mode.
-        2. For async training with disaggregated trainer and rollout, send_weights only by checkpoint engine.
+        分支：
+          1) checkpoint_engine.backend != \"naive\"：走 send_weights，适合训练与生成彻底分离。
+          2) naive：从 engine 抽 per_tensor_param，再 rollout.update_weights；含 LoRA 基座同步逻辑。
 
-        LoRA handling: when model.lora.merge=True (peft_merge), LoRA is merged into
-        base weights before sync. The engine returns full HF-keyed params with
-        peft_config=None, so the rollout receives a standard weight update.
+        LoRA：peft_merge=True 时先合并进基座再当普通权重同步。
         """
 
-        # 0. send_weights only for async training with disaggregated trainer and rollout
+        # 解耦架构：只通过 checkpoint 引擎传权重，不直接碰本进程 rollout 显存
         if self.config.rollout.checkpoint_engine.backend != "naive":
             per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
             await self.checkpoint_engine.send_weights(per_tensor_param)
@@ -721,12 +819,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
-        """Execute checkpoint engine method.
+        """
+        【RPC 转发】把 Driver 上的调用转到 self.checkpoint_engine 的同名方法（如 sleep/wake）。
 
-        Args:
-            method (str): Checkpoint engine method name.
-            *args: Variable length argument list.
-            **kwargs: Arbitrary keyword arguments.
-
+        dispatch DP_COMPUTE：按 rank 传不同参数；具体含义见 CheckpointEngine 实现。
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)

@@ -15,6 +15,20 @@
         data.train_files=/path/to/train.parquet \\
         data.val_files=/path/to/val.parquet
 
+**双智能体 + GRPO + 交替更新**（``DualAgentGRPORayPPOTrainer``）时，在示例参数基础上至少加上::
+
+    dual_agent.enabled=true \\
+    algorithm.adv_estimator=grpo \\
+    critic.enable=false \\
+    actor_rollout_ref.rollout.n=1 \\
+    dual_agent.rollout_n_a=4 dual_agent.rollout_n_b=4 \\
+    dual_agent.start_with_player_b=true
+
+并按显存与两阶段生成为 ``data.train_batch_size`` 等选择合适取值。
+
+可选：``actor_rollout_ref_b.model.path=...`` 指定与 A 不同的解题模型；未指定时 ``prepare_dual_agent_config`` 会复制
+``actor_rollout_ref``。数据行需携带 ``reward_model.ground_truth``（或 ``reward_utils.score_answer`` 支持的字段）以便规则判分。
+
 需已安装 ``verl``（如 ``pip install -e .``）；``recipe`` 由当前工作目录在 ``sys.path`` 中可被解析
 （``python -m recipe...`` 时默认会把 cwd 加入 ``sys.path``）。
 

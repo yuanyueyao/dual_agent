@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# 【中文】本包封装 Ray：ResourcePool / PlacementGroup → RayWorkerGroup → 对 Trainer 暴露与单机类似的 .update_actor() API。
+# 详细说明见 base.py 顶部注释块。
+
 from .base import (
     RayClassWithInitArgs,
     RayResourcePool,

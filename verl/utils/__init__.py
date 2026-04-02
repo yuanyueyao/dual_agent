@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""verl.utils 聚合入口：tokenizer、配置校验、分组统计等。
+
+【中文】业务代码常 ``from verl.utils import hf_tokenizer, validate_config``；子模块仍可直接 ``verl.utils.fs`` 引用。
+"""
+
 from . import config, tokenizer
 from .config import omega_conf_to_dataclass, validate_config
 from .groupwise import as_torch_index, group_mean_std

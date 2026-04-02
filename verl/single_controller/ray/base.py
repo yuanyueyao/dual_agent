@@ -11,6 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# =============================================================================
+# 【中文】本文件在 verl 里的角色（Ray 与训练 Worker 的胶水层）
+#
+# 1) Placement Group（placement_group）
+#    Ray 用来「预留一整块资源」的机制：例如某节点上连续 N 张 GPU，保证后面起的 Actor 落在这些 GPU 上，
+#    避免分布式训练时进程和设备错位。RayResourcePool.get_placement_groups() 会创建并 ray.get(pg.ready())。
+#
+# 2) RayWorkerGroup
+#    对「一组同构 Ray Actor（每个 rank 一个）」的封装。训练时 Driver 调用 wg.update_actor(batch)，
+#    内部会把 DataProto 按 DP 切分，对每个 worker 调用 .method.remote(...)，再 collect 合并结果。
+#
+# 3) func_generator / dispatch / collect
+#    Worker 上被 @register 装饰的方法，在 WorkerGroup 侧会包一层：先 dispatch 切片，再远程执行，再 collect。
+#
+# 4) create_colocated_worker_cls
+#    把多个角色（如 actor + critic）融进 **同一个 Ray Actor 进程**（共享同一组 GPU bundle），
+#    减少进程数；spawn() 再按前缀拆出「逻辑上的」多个 WorkerGroup 视图。
+# =============================================================================
 import inspect
 import logging
 import os
@@ -38,6 +57,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def get_random_string(length: int) -> str:
+    """生成随机字母数字串，作 PlacementGroup / Worker 名字前缀，避免多任务同名冲突。"""
     import random
     import string
 
@@ -46,14 +66,18 @@ def get_random_string(length: int) -> str:
 
 
 def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, blocking):
+    """把「单次 Driver 调用」变成：切分 batch → 多机 RPC → 可选 ray.get 阻塞 → 聚合结果。"""
+
     class Functor:
         def __call__(this, *args, **kwargs):
+            # dispatch：按 DP/TP 把 DataProto 切成每 rank 一份；必要时填充假样本以便整除
             args, kwargs = dispatch_fn(self, *args, **kwargs)
             padding_count = kwargs.pop(_padding_size_key, 0)
+            # execute：对每个 worker 调 method.remote，返回 ObjectRef 或列表
             output = execute_fn(method_name, *args, **kwargs)
             if blocking:
-                output = ray.get(output)
-            output = collect_fn(self, output)
+                output = ray.get(output)  # 阻塞等待所有 rank 完成
+            output = collect_fn(self, output)  # allgather 成 Driver 上完整 DataProto
             if padding_count > 0:
                 if isinstance(output, DataProto):
                     indices = [i for i in range(len(output))][:-padding_count]
@@ -68,13 +92,11 @@ def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, block
 
 def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[PlacementGroup]:
     """
-    Sort the placement groups by node ip, all bundles in a single placement group should be on the same node.
+    按节点 IP 对 PlacementGroup 列表排序。
 
-    FSDPCheckpointManager saves sharded model states and optimizer states in local storage, which requires RANK
-    to be consistent across nodes when resume from checkpoint.
-
-    With this function, if there's only one resource pool and there's no node change, RANK should be consistent
-    across nodes in multiple ray jobs, even if the whole ray cluster is restarted.
+    【中文为什么要排序】
+    FSDP 等把分片 checkpoint 写在 **本机路径** 上；多机时希望 rank 与节点对应关系在多次 Ray 任务间尽量稳定，
+    否则 resume 时可能读错分片。排序后配合固定 resource_pool_spec，可复现「第 i 个 PG 总在同一 IP」。
     """
     node_ip = {node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes()}
     pg_ip = {}
@@ -88,6 +110,7 @@ def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[Placement
 
 @ray.remote
 def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple[str, str]:
+    """在指定 PlacementGroup bundle 上起一个临时任务，只为拿该节点的 IP + 空闲端口，给 torch.distributed 当 MASTER_ADDR/PORT。"""
     addr = ray.util.get_node_ip_address().strip("[]")
 
     if master_port_range is None:
@@ -110,6 +133,8 @@ def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple
 
 
 class RayResourcePool(ResourcePool):
+    """描述「要多少 GPU、如何跨节点」，并延迟创建 Ray PlacementGroup（真正向集群申请资源）。"""
+
     def __init__(
         self,
         process_on_nodes: Optional[list[int]] = None,
@@ -128,6 +153,7 @@ class RayResourcePool(ResourcePool):
         self.accelerator_type = accelerator_type
 
     def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        # 每个 bundle 通常对应「一个进程 + 一张 GPU」；STRICT_PACK 尽量把同一 PG 的 bundle 放在同一节点
         if self.pgs is not None:
             return self.pgs
 
@@ -154,13 +180,19 @@ class RayResourcePool(ResourcePool):
             for idx, bundles in enumerate(pg_scheme)
         ]
 
-        ray.get([pg.ready() for pg in pgs])
+        ray.get([pg.ready() for pg in pgs])  # 阻塞直到集群真正留好这些 GPU/CPU
 
         self.pgs = sort_placement_group_by_node_ip(pgs)
         return pgs
 
 
 class SubRayResourcePool(RayResourcePool):
+    """
+    【子资源池】不新建 PG，只引用大池里一段连续 bundle（从 start_bundle_index 起 subgroup_world_size 个进程）。
+
+    用途：例如把同一 PG 上的 GPU 划给多个逻辑副本（rollout replica），每个副本一个 SubRayResourcePool。
+    """
+
     def __init__(
         self,
         placement_groups: list[PlacementGroup],
@@ -175,6 +207,7 @@ class SubRayResourcePool(RayResourcePool):
 
     @property
     def world_size(self):
+        """本子池逻辑上的进程数（不一定等于父池总 world_size）。"""
         return self.subgroup_world_size
 
 
@@ -182,6 +215,10 @@ class SubRayResourcePool(RayResourcePool):
 class ResourcePoolManager:
     """
     Define a resource pool specification. Resource pool will be initialized first.
+
+    【中文】
+    - resource_pool_spec：池子名 → 各节点 GPU 数列表，例如 global_pool: [8,8] 表示两节点各 8 卡。
+    - mapping：逻辑角色（Role）→ 用哪个池子名；create_resource_pool() 里会 new RayResourcePool 并检查集群 GPU 是否够。
     """
 
     resource_pool_spec: dict[str, list[int]]
@@ -189,18 +226,13 @@ class ResourcePoolManager:
     resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
 
     def create_resource_pool(self):
-        """Create Ray resource pools for distributed training.
+        """
+        根据 resource_pool_spec 实例化若干 RayResourcePool（**尚未** ray.get(pg.ready)，延迟到 get_placement_groups）。
 
-        Initializes resource pools based on the resource pool specification,
-        with each pool managing GPU resources across multiple nodes.
-        For FSDP backend, uses max_colocate_count=1 to merge WorkerGroups.
-        For Megatron backend, uses max_colocate_count>1 for different models.
+        max_colocate_count=3：每个 GPU bundle 上最多叠 3 个「逻辑 colocate 槽位」（与 verl 里 actor/critic/ref 组合相关），
+        实际 num_gpus 会用分数 1/max_colocate_count 申请。
         """
         for resource_pool_name, process_on_nodes in self.resource_pool_spec.items():
-            # max_colocate_count means the number of WorkerGroups (i.e. processes) in each RayResourcePool
-            # For FSDP backend, using max_colocate_count=3: actor_critic_ref, rollout, reward model (optional)
-            # For Megatron backend, we recommend using max_colocate_count>1
-            # that can utilize different WorkerGroup for differnt models
             resource_pool = RayResourcePool(
                 process_on_nodes=process_on_nodes, use_gpu=True, max_colocate_count=3, name_prefix=resource_pool_name
             )
@@ -209,15 +241,15 @@ class ResourcePoolManager:
         self._check_resource_available()
 
     def get_resource_pool(self, role) -> RayResourcePool:
-        """Get the resource pool of the worker_cls"""
+        """用 TaskRunner.mapping[role] 查到池名，再取 RayResourcePool 实例。"""
         return self.resource_pool_dict[self.mapping[role]]
 
     def get_n_gpus(self) -> int:
-        """Get the number of gpus in this cluster."""
+        """配置里声明的总 GPU 数之和（用于日志与吞吐估算，非 Ray 实时可用量）。"""
         return sum([n_gpus for process_on_nodes in self.resource_pool_spec.values() for n_gpus in process_on_nodes])
 
     def _check_resource_available(self):
-        """Check if the resource pool can be satisfied in this ray cluster."""
+        """启动前粗检：集群可见 GPU/NPU 总量是否不少于配置需求。"""
         node_available_resources = ray._private.state.available_resources_per_node()
         node_available_gpus = {
             node: node_info.get("GPU", 0) if "GPU" in node_info else node_info.get("NPU", 0)
@@ -238,6 +270,10 @@ class ResourcePoolManager:
 def extract_pg_from_exist(
     resource_pools: dict[str, RayResourcePool], src_role_names: list[str], resource_pool: RayResourcePool
 ) -> list:
+    """
+    【高级】从已有 resource_pools 里挑出若干 PG，满足 resource_pool.store 描述的进程数需求。
+    用于复用已占位资源、避免重复创建 PG（具体调用场景见 split_placement 等相关脚本）。
+    """
     src_pgs = [
         pg
         for role_name, resource_pool in resource_pools.items()
@@ -266,16 +302,16 @@ def split_resource_pool(
     resource_pool: RayResourcePool | SubRayResourcePool, split_size: int | list[int]
 ) -> list[SubRayResourcePool]:
     """
-    Split a RayResourcePool into multiple SubRayResourcePool.
-    resouce_pool can also be a SubRayResourcePool (have been splited) for multiple-time spliting.
+    把一个大池按 world_size 切成多个 SubRayResourcePool（共享同一组 placement_groups，偏移 start_bundle_index）。
+
+    【中文】用于「一池多副本」：例如多个 rollout replica 共享申请到的 GPU 带，但各用其中一段连续 rank。
 
     Args:
-        resource_pool (RayResourcePool | SubRayResourcePool): The resource pool to split.
-        split_size (int | list[int]): The size of each split. If int, all splits will have the same size.
-            If list[int], each element in the list represents the size of a split.
+        resource_pool: 父池或已切过的子池。
+        split_size: 整数表示每段同宽；列表表示各段宽度，之和须等于 world_size。
 
     Returns:
-        list[SubRayResourcePool]: A list of SubRayResourcePool after splitting.
+        SubRayResourcePool 列表。
     """
     # convert split_size to list[int]
     if isinstance(split_size, int):
@@ -312,6 +348,7 @@ def split_resource_pool(
 
 
 def merge_resource_pool(rp1: RayResourcePool, rp2: RayResourcePool) -> RayResourcePool:
+    """合并两个池的 store 与已创建 PG 列表（需参数一致；用于实验性资源重组）。"""
     assert rp1.use_gpu == rp2.use_gpu, "Both RayResourcePool must either use_gpu or not"
     assert rp1.max_colocate_count == rp2.max_colocate_count, "Both RayResourcePool must has the same max_colocate_count"
     assert rp1.n_gpus_per_node == rp2.n_gpus_per_node, "Both RayResourcePool must has the same n_gpus_per_node"
@@ -330,12 +367,7 @@ def merge_resource_pool(rp1: RayResourcePool, rp2: RayResourcePool) -> RayResour
 
 
 class RayClassWithInitArgs(ClassWithInitArgs):
-    """A wrapper class for Ray actors with initialization arguments.
-
-    This class extends ClassWithInitArgs to provide additional functionality for
-    configuring and creating Ray actors with specific resource requirements and
-    scheduling strategies.
-    """
+    """包装「Ray Actor 类 + 构造参数」，并在真正创建时挂上 PlacementGroupSchedulingStrategy / num_gpus。"""
 
     def __init__(self, cls, *args, **kwargs) -> None:
         # self._options = kwargs.pop('options', dict())
@@ -346,16 +378,14 @@ class RayClassWithInitArgs(ClassWithInitArgs):
     def set_additional_resource(self, additional_resource):
         """Set additional resource requirements for the actor.
 
-        Args:
-            additional_resource: Dictionary specifying additional resource requirements
+        【中文】合并进 `cls.options(...)`，用于自定义 Ray resource 键（多资源类型调度）。
         """
         self._additional_resource = additional_resource
 
     def update_options(self, options: dict):
         """Update the Ray actor creation options.
 
-        Args:
-            options: Dictionary of options to update
+        【中文】典型用法：写入 runtime_env（环境变量、nsight）、name、detached lifetime 等。
         """
         self._options.update(options)
 
@@ -370,23 +400,16 @@ class RayClassWithInitArgs(ClassWithInitArgs):
     ) -> Any:
         """Create and return a Ray actor with the configured options.
 
-        Args:
-            placement_group: Ray placement group for scheduling
-            placement_group_bundle_idx: Index of the bundle in the placement group
-            use_gpu: Whether to use GPU resources
-            num_gpus: Number of GPUs to allocate
-            sharing_with: Actor to share resources with
-            device_name: Device for training
-
-        Returns:
-            A Ray actor handle with the configured options
+        【中文】可调用对象：给定 PG 与 bundle 下标，合并 `_options` 后 `.remote(*args, **kwargs)`，返回 ActorHandle。
         """
         if sharing_with is not None:
+            # 与已有 Actor 同节点、共用 CUDA_VISIBLE_DEVICES（多进程绑同卡时需要）
             target_node_id = ray.get(sharing_with.get_node_id.remote())
             visible_devices = ray.get(sharing_with.get_cuda_visible_devices.remote())
             options = {"scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=target_node_id, soft=False)}
             return self.cls.options(**options).remote(*self.args, cuda_visible_devices=visible_devices, **self.kwargs)
 
+        # 常规路径：Actor 落在 placement_group 的某一个 bundle（通常一 bundle 一张 GPU）
         options = {
             "scheduling_strategy": PlacementGroupSchedulingStrategy(
                 placement_group=placement_group, placement_group_bundle_index=placement_group_bundle_idx
@@ -410,11 +433,11 @@ class RayClassWithInitArgs(ClassWithInitArgs):
 
 
 class RayWorkerGroup(WorkerGroup):
-    """A group of Ray workers that can be managed collectively.
+    """
+    【Ray 版进程组】self._workers 为 ActorHandle 列表；对外方法与 Worker 类上 @register 的方法对齐。
 
-    This class extends WorkerGroup to provide Ray-specific functionality for
-    creating and managing groups of Ray actors with specific resource requirements
-    and scheduling strategies.
+    初始化时：从 resource_pool 取 PG → 为每个 rank 调用 RayClassWithInitArgs(...) 创建 Actor →
+    _bind_worker_method 把 generate_sequences/update_actor 等绑到 self 上。
     """
 
     def __init__(
@@ -429,17 +452,15 @@ class RayWorkerGroup(WorkerGroup):
         ray_wait_register_center_timeout: int = 300,
         **kwargs,
     ) -> None:
-        """Initialize a RayWorkerGroup.
-
+        """
         Args:
-            resource_pool: Resource pool for worker allocation
-            ray_cls_with_init: Class with initialization arguments for workers
-            bin_pack: Whether to use strict bin packing for resource allocation
-            name_prefix: Prefix for worker names
-            detached: Whether workers should be detached
-            worker_names: Names of existing workers to attach to
-            ray_wait_register_center_timeout: Timeout for waiting on register center
-            **kwargs: Additional keyword arguments
+            resource_pool: 提供 PG 与 world_size；detached 模式可为 None。
+            ray_cls_with_init: 封装了 ray.remote(Cls) 与构造参数；fused 时 fused_worker_used=True。
+            bin_pack: True 时用 STRICT_PACK，尽量紧凑装箱节点。
+            detached: Actor 是否脱离 Driver 生命周期（长期服务场景）。
+            worker_names / worker_handles: 附着已有 Actor 时用，避免只持弱引用导致被回收。
+            ray_wait_register_center_timeout: 分布式注册中心等待超时（秒）。
+            **kwargs: master_addr/port、device_name、profile_steps、worker_env 等。
         """
         self._master_addr = kwargs.pop("master_addr", None)
         self._master_port = kwargs.pop("master_port", None)
@@ -465,6 +486,7 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
+        # 【中文】三种入口：① 附着已存在的 detached Actor；② 大池的子区间 SubRayResourcePool；③ 常规整池
         if self._is_init_with_detached_workers:
             self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
         elif isinstance(resource_pool, SubRayResourcePool):
@@ -485,6 +507,7 @@ class RayWorkerGroup(WorkerGroup):
             )
 
         if ray_cls_with_init is not None:
+            # 把 Worker 类里 @register 的方法绑到 self 上，调用时走 func_generator（自动 RPC）
             self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
 
         self.wg_dict = None
@@ -493,26 +516,23 @@ class RayWorkerGroup(WorkerGroup):
     def _is_worker_alive(self, worker: ray.actor.ActorHandle):
         """Check if a worker actor is still alive.
 
-        Args:
-            worker: Ray actor handle to check
-
-        Returns:
-            bool: True if the worker is alive, False otherwise
+        【中文】通过 Ray 内部 actor 状态表判断句柄是否仍有效（非 ALIVE 时不宜再 remote）。
         """
         worker_state_dict = get_actor(worker._actor_id.hex())
         return worker_state_dict.get("state", "undefined") == "ALIVE" if worker_state_dict is not None else False
 
     def _init_with_detached_workers(self, worker_names, worker_handles):
-        # ray.get_actor holds a weak reference to the actor, which causes actors garbage collected unexpectedly
-        # if we only hold spawn RayWorkerGroup. By passing actor handle explicitly, spawn RayWorkerGroup have
-        # strong reference to these actors.
-        # https://github.com/ray-project/ray/pull/45699
+        # 【中文】仅 ray.get_actor(name) 时 Ray 侧可能是弱引用，Actor 易被 GC；spawn 出的子 WG 应直接持有 handle 强引用。
+        # 见 https://github.com/ray-project/ray/pull/45699
         workers = worker_handles if worker_handles else [ray.get_actor(name=name) for name in worker_names]
         self._workers = workers
         self._world_size = len(workers)
 
     def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None):
-        """Get master addr and port for this worker group"""
+        """Get master addr and port for this worker group.
+
+        【中文】在指定 PG 的某个 bundle 上起一个轻量任务，选出 MASTER_ADDR/PORT，供所有 Worker 上 torch.distributed 使用。
+        """
         if self._master_addr is None and self._master_port is None:
             self._master_addr, self._master_port = ray.get(
                 get_master_addr_port.options(
@@ -539,11 +559,7 @@ class RayWorkerGroup(WorkerGroup):
     ):
         """Initialize the worker group by creating new workers from a resource pool.
 
-        Args:
-            resource_pool: Resource pool for worker allocation
-            ray_cls_with_init: Class with initialization arguments for workers
-            bin_pack: Whether to use strict bin packing for resource allocation
-            detached: Whether workers should be detached
+        【中文】按 ResourcePool 里的 PG 列表逐机、逐 local_rank 起 Ray Actor；首台机选 master 地址端口，再统一写入各进程环境变量。
         """
         self.resource_pool = resource_pool
         strategy = "PACK"
@@ -554,6 +570,8 @@ class RayWorkerGroup(WorkerGroup):
         self._world_size = world_size
         # cia.add_kwarg("_world_size", world_size)
 
+        # 【中文】外层：每个 PlacementGroup 通常对应一台机器（或 Ray 满足 STRICT_PACK 的一组 bundle）
+        # 内层：在该 PG 上为每个「本机进程」占一个 bundle 并起一个 Actor；rank 全局递增
         rank = -1
         local_world_size = resource_pool.store[0]
         for pg_idx, pg in enumerate(sort_placement_group_by_node_ip(pgs)):
@@ -575,12 +593,8 @@ class RayWorkerGroup(WorkerGroup):
                 )
 
     def _init_with_subresource_pool(self, resource_pool, ray_cls_with_init, bin_pack, detached, worker_env=None):
-        """Initialize the worker group by creating new workers from a resource pool or sub resource pool.
-        Args:
-            resource_pool: Resource pool for worker allocation
-            ray_cls_with_init: Class with initialization arguments for workers
-            bin_pack: Whether to use strict bin packing for resource allocation
-            detached: Whether workers should be detached
+        """
+        与 _init_with_resource_pool 类似，但从 SubRayResourcePool.start_bundle_index 起只建 subgroup_world_size 个 Actor。
         """
         strategy = "PACK"
         if bin_pack:
@@ -620,9 +634,11 @@ class RayWorkerGroup(WorkerGroup):
         if self.use_gpu and not use_gpu:
             raise ValueError("use_gpu is True but resource_pool.use_gpu is False")
         local_world_size = resource_pool.store[0]
+        # 【中文】Ray 的 num_gpus 可以是分数：同一 PG bundle 上 colocate 多个 Actor 时，每人占 1/max_colocate 张卡
         num_gpus = 1 / resource_pool.max_colocate_count
 
         # we pass in environment variable at option so that Worker can use environment variable to set
+        # 每个 Worker 进程内会用这些环境变量初始化 torch.distributed，与 Ray 只负责「起进程+绑 GPU」
         env_vars = {
             "WORLD_SIZE": str(world_size),
             "RANK": str(rank),
@@ -665,7 +681,7 @@ class RayWorkerGroup(WorkerGroup):
         if detached:
             ray_cls_with_init.update_options({"lifetime": "detached"})
 
-        # create a worker
+        # 在指定 PG 的第 local_rank 个 bundle 上起一个 Actor；返回的是句柄，不是本地实例
         worker = ray_cls_with_init(
             placement_group=pg,
             placement_group_bundle_idx=local_rank,
@@ -691,13 +707,7 @@ class RayWorkerGroup(WorkerGroup):
     ):
         """Create a worker group from existing detached workers.
 
-        Args:
-            name_prefix: Prefix for worker names
-            worker_names: Names of existing workers to attach to
-            ray_cls_with_init: Class with initialization arguments for workers
-
-        Returns:
-            A new RayWorkerGroup instance
+        【中文】不新建 Actor，只把已有 detached worker 的 name 或 handle 包成 RayWorkerGroup，便于 spawn/fuse 做多角色视图。
         """
         worker_group = cls(
             resource_pool=None,
@@ -717,6 +727,9 @@ class RayWorkerGroup(WorkerGroup):
 
         Returns:
             Dictionary of worker groups keyed by prefix
+
+        【中文】colocate 时多个角色共用一个物理 Ray Actor，但对外希望 `wg.update_actor` / `wg.update_critic` 分开调用。
+        这里为每个 prefix 建一个「视图」WorkerGroup：底层仍是同一组 worker 句柄，方法名去掉前缀后绑到对象上。
         """
         if self.fused_worker_used:
             return self.spawn_fused(prefix_set)
@@ -752,6 +765,8 @@ class RayWorkerGroup(WorkerGroup):
 
         Returns:
             Dictionary of worker groups keyed by prefix
+
+        【中文】FusedWorker：物理上 **一个** Ray Actor，逻辑上多角色；这里 deepcopy 组壳子并 _bind 子类方法，避免重复起进程。
         """
         wg_dict = dict()
         for key in prefix_set:
@@ -764,8 +779,8 @@ class RayWorkerGroup(WorkerGroup):
     def fuse(self, prefix_set):
         """Fuse multiple worker groups into the current worker group.
 
-        Args:
-            prefix_set: Set of prefixes to fuse into the worker group
+        【中文】先 spawn 得到「每个角色一个逻辑 WG」（共享同一组 worker 句柄），再把 `self.actor` / `self.critic` 等属性挂上，
+        并重新绑定合成类上的全部方法名列表，供 fused 模式下 `_execute_remote_single_worker` 分发。
         """
         if self.wg_dict is None:
             self.wg_dict = self.spawn(prefix_set)
@@ -776,84 +791,41 @@ class RayWorkerGroup(WorkerGroup):
     def _execute_remote_single_worker(self, worker, method_name: str, *args, **kwargs):
         """Execute a method on a single worker remotely.
 
-        Args:
-            worker: The worker actor handle
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            Remote object reference to the method execution
+        【中文】返回 ObjectRef（未 ray.get）。Fused 时若方法不在本角色白名单，则改调 `_fuw_execute`，把真实方法名编码进第一个参数。
         """
         if self.fused_worker_used and method_name not in self.method_names:
             remote_call = getattr(worker, self.fused_worker_execute_fn_name)
             return remote_call.remote(f"{self.sub_cls_name}_fwmn_{method_name}", *args, **kwargs)
-        # fused worker not used
+        # 普通模式：直接调用 Ray Actor 上暴露的同名方法（由 Worker 基类/装饰器注册）
         remote_call = getattr(worker, method_name)
         return remote_call.remote(*args, **kwargs)
 
     def execute_rank_zero_sync(self, method_name: str, *args, **kwargs):
         """Execute a method on rank zero worker synchronously.
 
-        Args:
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            Result of the method execution
+        【中文】仅在全局 rank0 上执行并阻塞等到结果（适合读配置、单卡预处理等）。
         """
         return ray.get(self.execute_rank_zero_async(method_name, *args, **kwargs))
 
     def execute_rank_zero_async(self, method_name: str, *args, **kwargs):
         """Execute a method on rank zero worker asynchronously.
 
-        Args:
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            Remote object reference to the method execution
+        【中文】只对 `self._workers[0]` 发 remote，返回 ObjectRef，由调用方 ray.get 或与其他 ref 一起 wait。
         """
         return self._execute_remote_single_worker(self._workers[0], method_name, *args, **kwargs)
 
     def execute_rank_zero(self, method_name: str, *args, **kwargs):
-        """Alias for execute_rank_zero_async.
-
-        Args:
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            Remote object reference to the method execution
-        """
+        """Alias for execute_rank_zero_async."""
         return self.execute_rank_zero_async(method_name, *args, **kwargs)
 
     def execute_all(self, method_name: str, *args, **kwargs):
-        """Alias for execute_all_async.
-
-        Args:
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            List of remote object references to the method executions
-        """
+        """Alias for execute_all_async."""
         return self.execute_all_async(method_name, *args, **kwargs)
 
     def execute_all_sync(self, method_name: str, *args, **kwargs):
         """Execute a method on all workers synchronously.
 
-        Args:
-            method_name: Name of the method to execute
-            *args: Positional arguments for the method
-            **kwargs: Keyword arguments for the method
-
-        Returns:
-            List of results from all workers
+        【中文】对 execute_all_async 的返回值整包 ray.get，得到各 rank 结果的 list。
         """
         return ray.get(self.execute_all_async(method_name, *args, **kwargs))
 
@@ -867,6 +839,10 @@ class RayWorkerGroup(WorkerGroup):
 
         Returns:
             List of remote object references to the method executions
+
+        【中文】这是 **func_generator 里 execute_fn 的底层**：对每个 self._workers[i] 调用
+        worker.method_name.remote(...)。若 args/kwargs 已是「长度为 world_size 的 list」，则第 i 个 worker
+        只拿第 i 片（与 dispatch_dp_compute 等配合）；否则每个 worker 收到 **相同** 的 args/kwargs。
         """
         # Here, we assume that if all arguments in args and kwargs are lists,
         # and their lengths match len(self._workers), we'll distribute each
@@ -907,6 +883,9 @@ class RayWorkerGroup(WorkerGroup):
 """
 Utilities that enables creating workers inside the same ray.Actor,
 with code written in separate ray.Actors.
+
+【中文】Colocate / Fused：多个逻辑 Worker 类共驻 **一个** Ray Actor 进程，减少进程数与跨进程拷贝；
+Driver 仍通过 RayWorkerGroup + `_fuw_execute` 或带前缀方法名把调用路由到子实例。
 """
 
 
@@ -915,6 +894,9 @@ def _bind_workers_method_to_parent(cls, key, user_defined_cls):
     """
     Binds the methods of each worker to the WorkerDict.
     Note that we only bind public methods that are decorated by register
+
+    【中文】旧版 WorkerDict：把子类里带 MAGIC_ATTR（@register）的方法绑到外层，一般加 `{role}_` 前缀；
+    DIRECT_ROLLOUT_METHOD 且 key 含 rollout 时可无前缀，供推理入口直连。
     """
 
     for method_name in dir(user_defined_cls):
@@ -960,6 +942,7 @@ def _bind_workers_method_to_parent(cls, key, user_defined_cls):
 
 
 def _unwrap_ray_remote(cls):
+    """【中文】ray.remote(Foo) 得到的是包装类，取 __ray_actor_class__ 才是用户定义的 Foo。"""
     if hasattr(cls, "__ray_actor_class__"):
         cls = cls.__ray_actor_class__
     return cls
@@ -969,6 +952,8 @@ def _determine_fsdp_megatron_base_class(mros: list):
     """
     - megatron: base class should be MegatronWorker
     - fsdp: base class should be Worker
+
+    【中文】合成 colocate 类时要选一个统一基类，以便 super().__init__ 与 Worker 协议一致。
     """
     for cls in mros[0]:
         if cls.__name__ == "MegatronWorker":
@@ -983,6 +968,9 @@ def create_colocated_worker_cls(class_dict: dict[str, RayClassWithInitArgs]):
     """
     This function should return a class instance that delegates the calls to every
     cls in cls_dict
+
+    【中文】生成一个 **Ray 可 remote 的合成类**：其 __init__ 里会构造 class_dict 里每一个子 Worker，
+    同一进程内挂多个角色，适合 Actor/Critic/Ref 同卡 colocate（注意显存是否够）。
     """
     cls_dict = {}
     init_args_dict = {}
@@ -1043,6 +1031,9 @@ def create_colocated_worker_raw_cls(class_dict: dict[str, RayClassWithInitArgs])
     `FusedClass.fused_worker_dict` -> {"class_name": FusedClass}
         The same as `FusedWorker.fused_worker_dict`, enables underlying class to access other
         underlying classes.
+
+    【中文】新版 Fused：单 Actor 内 `fused_worker_dict` 持有各角色实例；RPC 方法名形如 `{cls}_fwmn_{method}`，
+    由 `_fuw_execute` 拆开后转发到对应子对象（与旧 WorkerDict 的 worker_dict[key] 等价思路）。
     """
     raw_cls_dict = {cls_name: _unwrap_ray_remote(cia.cls) for cls_name, cia in class_dict.items()}
     init_args_dict = {cls_name: cia.args for cls_name, cia in class_dict.items()}
@@ -1079,8 +1070,7 @@ def create_colocated_worker_raw_cls(class_dict: dict[str, RayClassWithInitArgs])
                 setattr(worker, Worker.fused_worker_attr_name, self.fused_worker_dict)
 
         def _fuw_execute(self, method_name: str, *args, **kwargs):
-            # for fused_worker, method_name is in a form of "{cls_name}_fwmn_{method_name}"
-            # where fwmn stands "fused worker method name"
+            # 【中文】Driver 侧把真实调用编码成 "{角色}_fwmn_{方法名}"，此处解析后同步调用子 Worker 实例方法（仍在 Actor 内）。
             names = method_name.split("_fwmn_")
             cls_name = names[0]
             method_name = names[1]
@@ -1111,6 +1101,9 @@ def create_colocated_worker_cls_fused(class_dict: dict[str, RayClassWithInitArgs
     `ColocateWorkerGroup.fuse(prefix_set)`
         After executing this function, `ColocateWorkerGroup.{class_name}` will return WorkerGroup
         with methods of underlying class `class_name` attached.
+
+    【中文】对外 API 与旧 create_colocated_worker_cls 类似，但底层改为 FusedWorker + fused_worker_used 标记，
+    RayWorkerGroup 在 remote 时会走 `_fuw_execute` 分发。
     """
     raw_colocated_worker_cls = create_colocated_worker_raw_cls(class_dict)
 
